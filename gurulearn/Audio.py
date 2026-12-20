@@ -20,13 +20,26 @@ from sklearn.metrics import classification_report, confusion_matrix
 
 # Handle Keras import for different TensorFlow versions
 try:
-    # TensorFlow 2.16+ with standalone Keras 3
+    # Standalone Keras (Keras 3 ships with TensorFlow 2.16+)
     import keras
     from keras import layers, Model, optimizers, callbacks
 except ImportError:
-    # TensorFlow 2.x with bundled Keras
+    # Older TensorFlow with bundled Keras 2
     from tensorflow import keras
     from tensorflow.keras import layers, Model, optimizers, callbacks
+
+AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+_METADATA_FILE = "audio_metadata.json"
+
+
+def _pad_or_truncate(features: list[np.ndarray], length: int) -> np.ndarray:
+    """Stack (time, n_features) arrays into (n, length, n_features), zero padded at the end."""
+    n_feat = features[0].shape[1]
+    out = np.zeros((len(features), length, n_feat), dtype=np.float32)
+    for i, feat in enumerate(features):
+        t = min(length, feat.shape[0])
+        out[i, :t] = feat[:t]
+    return out
 
 
 @dataclass
@@ -70,6 +83,9 @@ class AudioRecognition:
         self.sample_rate = sample_rate
         self.n_mfcc = n_mfcc
         self._label_mapping: dict[str, str] = {}
+        self._feature_mean: np.ndarray | None = None
+        self._feature_std: np.ndarray | None = None
+        self._max_length: int | None = None
 
     def extract_features(self, audio_signal: np.ndarray, sr: int | None = None) -> np.ndarray:
         """
@@ -89,7 +105,21 @@ class AudioRecognition:
         spectral_contrast = librosa.feature.spectral_contrast(y=audio_signal, sr=sr)
         
         combined_features = np.concatenate([mfccs, chroma, spectral_contrast], axis=0)
-        return combined_features.T
+        return combined_features.T.astype(np.float32)
+
+    def _normalize(self, X: np.ndarray, lengths: np.ndarray | None = None) -> np.ndarray:
+        """Standardise each feature with statistics computed on the training set.
+
+        MFCCs are in the hundreds while chroma lies in [0, 1]; without
+        scaling the network effectively ignores the small features.
+        """
+        if self._feature_mean is None or self._feature_std is None:
+            return X
+        X = (X - self._feature_mean) / self._feature_std
+        if lengths is not None:  # keep the padding at exactly zero
+            for i, n in enumerate(lengths):
+                X[i, n:] = 0.0
+        return X.astype(np.float32)
 
     def augment_audio(self, signal: np.ndarray, sr: int) -> list[np.ndarray]:
         """
@@ -121,6 +151,46 @@ class AudioRecognition:
         
         return augmented
 
+    def _list_files(self, data_dir: str | Path) -> tuple[list[Path], list[str]]:
+        """List audio files and their class labels (one sub-folder per class)."""
+        data_dir = Path(data_dir)
+        if not data_dir.is_dir():
+            raise FileNotFoundError(f"Data directory not found: {data_dir}")
+        files: list[Path] = []
+        labels: list[str] = []
+        for label_dir in sorted(data_dir.iterdir()):
+            if not label_dir.is_dir() or label_dir.name.startswith("."):
+                continue
+            for audio_file in sorted(label_dir.iterdir()):
+                if audio_file.is_file() and audio_file.suffix.lower() in AUDIO_EXTENSIONS:
+                    files.append(audio_file)
+                    labels.append(label_dir.name)
+        return files, labels
+
+    def _features_for_files(
+        self,
+        files: list[Path],
+        labels: list[str],
+        augment: bool,
+    ) -> tuple[list[np.ndarray], list[str]]:
+        """Extract features for files, optionally adding augmented copies."""
+        X: list[np.ndarray] = []
+        y: list[str] = []
+        for audio_file, label in zip(files, labels):
+            try:
+                signal, sr = librosa.load(str(audio_file), sr=self.sample_rate)
+                if signal.size == 0:
+                    raise ValueError("empty audio")
+                X.append(self.extract_features(signal, sr))
+                y.append(label)
+                if augment:
+                    for aug_signal in self.augment_audio(signal, sr):
+                        X.append(self.extract_features(aug_signal, sr))
+                        y.append(label)
+            except Exception as e:
+                print(f"Warning: Could not process {audio_file}: {e}")
+        return X, y
+
     def load_data_with_augmentation(
         self, 
         data_dir: str | Path,
@@ -136,41 +206,8 @@ class AudioRecognition:
         Returns:
             Tuple of (features list, labels array)
         """
-        data_dir = Path(data_dir)
-        X: list[np.ndarray] = []
-        y: list[str] = []
-        
-        # Supported audio formats
-        audio_extensions = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
-        
-        for label_dir in data_dir.iterdir():
-            if not label_dir.is_dir():
-                continue
-                
-            label = label_dir.name
-            
-            for audio_file in label_dir.iterdir():
-                if audio_file.suffix.lower() not in audio_extensions:
-                    continue
-                
-                try:
-                    signal, sr = librosa.load(str(audio_file), sr=self.sample_rate)
-                    
-                    # Extract features from original
-                    features = self.extract_features(signal, sr)
-                    X.append(features)
-                    y.append(label)
-                    
-                    # Add augmented versions
-                    if augment:
-                        for aug_signal in self.augment_audio(signal, sr):
-                            aug_features = self.extract_features(aug_signal, sr)
-                            X.append(aug_features)
-                            y.append(label)
-                            
-                except Exception as e:
-                    print(f"Warning: Could not process {audio_file}: {e}")
-        
+        files, labels = self._list_files(data_dir)
+        X, y = self._features_for_files(files, labels, augment)
         return X, np.array(y)
 
     def _build_model(self, input_shape: tuple[int, int], num_classes: int) -> Model:
@@ -236,33 +273,58 @@ class AudioRecognition:
 
         # Load and prepare data
         print("Loading and processing audio data...")
-        X, y = self.load_data_with_augmentation(data_path, augment=augment)
-        
-        if len(X) == 0:
+        files, file_labels = self._list_files(data_path)
+        if not files:
             raise ValueError(f"No audio files found in {data_path}")
-        
-        y_encoded = self.le.fit_transform(y)
-        num_classes = len(np.unique(y_encoded))
-        
-        print(f"Loaded {len(X)} samples across {num_classes} classes")
+
+        self.le.fit(file_labels)
+        num_classes = len(self.le.classes_)
+        if num_classes < 2:
+            raise ValueError(f"Need at least 2 classes, found {list(self.le.classes_)}")
+
+        # Split *files* before augmenting. Augmented copies of a clip are
+        # near-duplicates, so splitting afterwards leaks test clips into
+        # training and inflates the test accuracy.
+        idx = np.arange(len(files))
+        counts = np.bincount(self.le.transform(file_labels))
+        n_test = int(np.ceil(test_size * len(files)))
+        stratify = file_labels if counts.min() >= 2 and n_test >= num_classes else None
+        train_idx, test_idx = train_test_split(
+            idx, test_size=test_size, random_state=42, stratify=stratify
+        )
+        X_train_list, y_train_raw = self._features_for_files(
+            [files[i] for i in train_idx], [file_labels[i] for i in train_idx], augment
+        )
+        X_test_list, y_test_raw = self._features_for_files(
+            [files[i] for i in test_idx], [file_labels[i] for i in test_idx], False
+        )
+        if not X_train_list or not X_test_list:
+            raise ValueError("Not enough readable audio files to build train and test sets.")
+
+        print(f"Loaded {len(X_train_list)} training samples (with augmentation) and "
+              f"{len(X_test_list)} test samples across {num_classes} classes")
         print(f"Classes: {list(self.le.classes_)}")
 
-        # Pad sequences to same length
-        max_length = max(len(feat) for feat in X)
-        X_padded = keras.utils.pad_sequences(
-            X, maxlen=max_length, padding="post", dtype="float32"
-        )
+        y_train = self.le.transform(y_train_raw)
+        y_test = self.le.transform(y_test_raw)
 
-        # Split data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_padded, y_encoded, 
-            test_size=test_size, 
-            random_state=42, 
-            stratify=y_encoded
-        )
+        # Pad sequences to the longest training clip
+        max_length = max(len(feat) for feat in X_train_list)
+        self._max_length = max_length
+        train_lengths = np.array([min(len(f), max_length) for f in X_train_list])
+        test_lengths = np.array([min(len(f), max_length) for f in X_test_list])
+        X_train = _pad_or_truncate(X_train_list, max_length)
+        X_test = _pad_or_truncate(X_test_list, max_length)
+
+        # Feature standardisation, fit on real (unpadded) training frames only
+        frames = np.concatenate([f[:max_length] for f in X_train_list], axis=0)
+        self._feature_mean = frames.mean(axis=0).astype(np.float32)
+        self._feature_std = (frames.std(axis=0) + 1e-6).astype(np.float32)
+        X_train = self._normalize(X_train, train_lengths)
+        X_test = self._normalize(X_test, test_lengths)
 
         # Build model
-        input_shape = (max_length, X_padded.shape[2])
+        input_shape = (max_length, X_train.shape[2])
         self.model = self._build_model(input_shape, num_classes)
 
         # Learning rate schedule
@@ -294,19 +356,27 @@ class AudioRecognition:
             )
         ]
 
-        # Train
+        # Train (shuffle first: validation_split takes the *last* 20% of rows)
         print("\nStarting training...")
+        order = np.random.permutation(len(X_train))
+        X_train, y_train = X_train[order], y_train[order]
+        use_val = len(X_train) >= 5
+        if not use_val:
+            for cb in training_callbacks:
+                if hasattr(cb, "monitor"):
+                    cb.monitor = cb.monitor.replace("val_", "")
         history = self.model.fit(
             X_train, y_train,
             epochs=epochs,
             batch_size=batch_size,
-            validation_split=0.2,
+            validation_split=0.2 if use_val else 0.0,
             callbacks=training_callbacks,
             verbose=1
         )
 
         # Evaluate
         test_loss, test_accuracy = self.model.evaluate(X_test, y_test, verbose=0)
+        test_loss, test_accuracy = float(test_loss), float(test_accuracy)
         print(f"\nTest Loss: {test_loss:.4f}, Test Accuracy: {test_accuracy:.4f}")
 
         # Classification report
@@ -314,7 +384,12 @@ class AudioRecognition:
         y_pred_classes = np.argmax(y_pred, axis=1)
         
         print("\nClassification Report:")
-        print(classification_report(y_test, y_pred_classes, target_names=self.le.classes_))
+        print(classification_report(
+            y_test, y_pred_classes,
+            labels=np.arange(num_classes),
+            target_names=[str(c) for c in self.le.classes_],
+            zero_division=0,
+        ))
 
         # Save plots
         if save_plots:
@@ -323,11 +398,12 @@ class AudioRecognition:
         # Save model
         self._save_model(model_dir)
 
+        hist = history.history
         return TrainingHistory(
-            train_accuracy=history.history["accuracy"],
-            val_accuracy=history.history["val_accuracy"],
-            train_loss=history.history["loss"],
-            val_loss=history.history["val_loss"],
+            train_accuracy=[float(v) for v in hist.get("accuracy", [])],
+            val_accuracy=[float(v) for v in hist.get("val_accuracy", [])],
+            train_loss=[float(v) for v in hist.get("loss", [])],
+            val_loss=[float(v) for v in hist.get("val_loss", [])],
             test_accuracy=test_accuracy,
             test_loss=test_loss
         )
@@ -344,7 +420,7 @@ class AudioRecognition:
         import seaborn as sns
 
         # Confusion matrix
-        cm = confusion_matrix(y_test, y_pred)
+        cm = confusion_matrix(y_test, y_pred, labels=np.arange(len(self.le.classes_)))
         plt.figure(figsize=(10, 8))
         sns.heatmap(cm, annot=True, fmt="d", xticklabels=self.le.classes_, yticklabels=self.le.classes_)
         plt.title("Confusion Matrix")
@@ -358,16 +434,16 @@ class AudioRecognition:
         plt.figure(figsize=(12, 4))
         
         plt.subplot(1, 2, 1)
-        plt.plot(history.history["accuracy"], label="Training Accuracy")
-        plt.plot(history.history["val_accuracy"], label="Validation Accuracy")
+        plt.plot(history.history.get("accuracy", []), label="Training Accuracy")
+        plt.plot(history.history.get("val_accuracy", []), label="Validation Accuracy")
         plt.title("Model Accuracy")
         plt.xlabel("Epoch")
         plt.ylabel("Accuracy")
         plt.legend()
 
         plt.subplot(1, 2, 2)
-        plt.plot(history.history["loss"], label="Training Loss")
-        plt.plot(history.history["val_loss"], label="Validation Loss")
+        plt.plot(history.history.get("loss", []), label="Training Loss")
+        plt.plot(history.history.get("val_loss", []), label="Validation Loss")
         plt.title("Model Loss")
         plt.xlabel("Epoch")
         plt.ylabel("Loss")
@@ -384,10 +460,22 @@ class AudioRecognition:
         self.model.save(model_path)
 
         # Save label mapping
-        label_mapping = {str(i): label for i, label in enumerate(self.le.classes_)}
+        label_mapping = {str(i): str(label) for i, label in enumerate(self.le.classes_)}
         mapping_path = model_dir / "label_mapping.json"
         with open(mapping_path, "w", encoding="utf-8") as f:
             json.dump(label_mapping, f, indent=2)
+        self._label_mapping = label_mapping
+
+        # Everything predict() needs to reproduce the training features
+        metadata = {
+            "sample_rate": self.sample_rate,
+            "n_mfcc": self.n_mfcc,
+            "max_length": self._max_length,
+            "feature_mean": None if self._feature_mean is None else self._feature_mean.tolist(),
+            "feature_std": None if self._feature_std is None else self._feature_std.tolist(),
+        }
+        with open(model_dir / _METADATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=2)
 
         print(f"Model saved to {model_path}")
 
@@ -400,11 +488,26 @@ class AudioRecognition:
         if not model_path.exists():
             model_path = model_dir / "audio_recognition_model.h5"
         
+        if not model_path.exists():
+            raise FileNotFoundError(f"No trained audio model found in {model_dir}")
         self.model = keras.models.load_model(model_path)
         
         mapping_path = model_dir / "label_mapping.json"
         with open(mapping_path, "r", encoding="utf-8") as f:
             self._label_mapping = json.load(f)
+
+        # Models saved by older versions have no metadata (no normalisation)
+        meta_path = model_dir / _METADATA_FILE
+        self._feature_mean = self._feature_std = None
+        if meta_path.exists():
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.sample_rate = meta.get("sample_rate", self.sample_rate)
+            self.n_mfcc = meta.get("n_mfcc", self.n_mfcc)
+            self._max_length = meta.get("max_length")
+            if meta.get("feature_mean") is not None:
+                self._feature_mean = np.asarray(meta["feature_mean"], dtype=np.float32)
+                self._feature_std = np.asarray(meta["feature_std"], dtype=np.float32)
 
     def predict(self, input_wav: str | Path, model_dir: str | Path = "model_folder") -> PredictionResult:
         """
@@ -424,11 +527,11 @@ class AudioRecognition:
         signal, sr = librosa.load(str(input_wav), sr=self.sample_rate)
         features = self.extract_features(signal, sr)
         
-        # Pad to model's expected input length
-        max_length = self.model.input_shape[1]
-        features_padded = keras.utils.pad_sequences(
-            [features], maxlen=max_length, padding="post", dtype="float32"
-        )
+        # Pad / truncate to the model's expected input length (keep the start
+        # of the clip, as in training)
+        max_length = self.model.input_shape[1] or self._max_length or len(features)
+        features_padded = _pad_or_truncate([features], max_length)
+        features_padded = self._normalize(features_padded, np.array([min(len(features), max_length)]))
 
         # Predict
         predictions = self.model.predict(features_padded, verbose=0)

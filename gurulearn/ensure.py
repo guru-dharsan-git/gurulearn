@@ -20,31 +20,44 @@ class DependencyStatus(NamedTuple):
 
 
 # Core dependencies required for basic functionality
+# Keep minimum versions in sync with pyproject.toml.
 CORE_DEPENDENCIES = {
-    "numpy": {"import": "numpy", "min_version": "1.22.0"},
-    "pandas": {"import": "pandas", "min_version": "1.3.0"},
+    "numpy": {"import": "numpy", "min_version": "1.24.0", "pip": "numpy"},
+    "pandas": {"import": "pandas", "min_version": "2.0.0", "pip": "pandas"},
+    "scikit-learn": {"import": "sklearn", "min_version": "1.3.0", "pip": "scikit-learn"},
 }
 
 # Optional dependencies grouped by feature
 OPTIONAL_DEPENDENCIES = {
     "ml": {
-        "scikit-learn": {"import": "sklearn", "min_version": "1.0.0"},
-        "xgboost": {"import": "xgboost", "min_version": "1.7.0"},
+        "xgboost": {"import": "xgboost", "min_version": "2.0.0", "pip": "xgboost"},
+        "lightgbm": {"import": "lightgbm", "min_version": "4.0.0", "pip": "lightgbm"},
     },
     "vision": {
-        "torch": {"import": "torch", "min_version": "2.0.0"},
-        "torchvision": {"import": "torchvision", "min_version": "0.15.0"},
-        "opencv": {"import": "cv2", "min_version": "4.5.0"},
-        "pillow": {"import": "PIL", "min_version": "9.0.0"},
+        "torch": {"import": "torch", "min_version": "2.0.0", "pip": "torch"},
+        "torchvision": {"import": "torchvision", "min_version": "0.15.0", "pip": "torchvision"},
+        "pillow": {"import": "PIL", "min_version": "10.0.0", "pip": "pillow"},
+    },
+    "medical": {
+        "opencv": {"import": "cv2", "min_version": "4.8.0", "pip": "opencv-python-headless"},
     },
     "audio": {
-        "tensorflow": {"import": "tensorflow", "min_version": "2.16.0"},
-        "librosa": {"import": "librosa", "min_version": "0.9.0"},
+        "tensorflow": {"import": "tensorflow", "min_version": "2.16.0", "pip": "tensorflow"},
+        "librosa": {"import": "librosa", "min_version": "0.10.0", "pip": "librosa"},
     },
     "agent": {
-        "langchain": {"import": "langchain", "min_version": "0.3.0"},
-        "langchain-ollama": {"import": "langchain_ollama", "min_version": "0.3.0"},
-        "faiss-cpu": {"import": "faiss", "min_version": "1.7.0"},
+        "langchain": {"import": "langchain", "min_version": "0.3.0", "pip": "langchain"},
+        "langchain-community": {"import": "langchain_community", "min_version": "0.3.0",
+                                "pip": "langchain-community"},
+        "langchain-ollama": {"import": "langchain_ollama", "min_version": "0.3.0",
+                             "pip": "langchain-ollama"},
+        "faiss-cpu": {"import": "faiss", "min_version": "1.9.0", "pip": "faiss-cpu"},
+    },
+    "ocr": {
+        "torch": {"import": "torch", "min_version": "2.0.0", "pip": "torch"},
+        "opencv": {"import": "cv2", "min_version": "4.8.0", "pip": "opencv-python-headless"},
+        "albumentations": {"import": "albumentations", "min_version": "1.3.0",
+                           "pip": "albumentations"},
     },
 }
 
@@ -60,7 +73,27 @@ def _get_version(module) -> str | None:
     return None
 
 
-def check_dependency(name: str, import_name: str, required: bool = False) -> DependencyStatus:
+def _version_tuple(version: str) -> tuple[int, ...]:
+    parts = []
+    for piece in version.split("+")[0].split("."):
+        digits = ""
+        for ch in piece:  # leading digits only: "0rc1" -> 0
+            if not ch.isdigit():
+                break
+            digits += ch
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def check_dependency(
+    name: str,
+    import_name: str,
+    required: bool = False,
+    min_version: str | None = None,
+    pip_name: str | None = None,
+) -> DependencyStatus:
     """
     Check if a single dependency is installed.
     
@@ -72,24 +105,19 @@ def check_dependency(name: str, import_name: str, required: bool = False) -> Dep
     Returns:
         DependencyStatus with installation information
     """
+    pip_name = pip_name or name
+    spec = f"{pip_name}>={min_version}" if min_version else pip_name
+    install_cmd = f'pip install "{spec}"' if min_version else f"pip install {pip_name}"
     try:
         module = __import__(import_name)
-        version = _get_version(module)
-        return DependencyStatus(
-            name=name,
-            installed=True,
-            version=version,
-            required=required,
-            install_cmd=f"pip install {name}"
-        )
-    except ImportError:
-        return DependencyStatus(
-            name=name,
-            installed=False,
-            version=None,
-            required=required,
-            install_cmd=f"pip install {name}"
-        )
+    except Exception:  # a broken install can raise more than ImportError
+        return DependencyStatus(name, False, None, required, install_cmd)
+
+    version = _get_version(module)
+    # Installed but too old counts as missing, with an upgrade hint
+    if min_version and version and _version_tuple(version) < _version_tuple(min_version):
+        return DependencyStatus(name, False, version, required, install_cmd + " --upgrade")
+    return DependencyStatus(name, True, version, required, install_cmd)
 
 
 def ensure_dependencies(feature: str | None = None, verbose: bool = False) -> dict[str, bool]:
@@ -112,7 +140,8 @@ def ensure_dependencies(feature: str | None = None, verbose: bool = False) -> di
     
     # Always check core dependencies
     for name, info in CORE_DEPENDENCIES.items():
-        result = check_dependency(name, info["import"], required=True)
+        result = check_dependency(name, info["import"], True, info.get("min_version"),
+                                  info.get("pip"))
         status[name] = result.installed
         if not result.installed:
             missing_required.append(result)
@@ -130,20 +159,20 @@ def ensure_dependencies(feature: str | None = None, verbose: bool = False) -> di
     
     for group in groups:
         for name, info in group.items():
-            result = check_dependency(name, info["import"], required=False)
+            result = check_dependency(name, info["import"], False, info.get("min_version"),
+                                      info.get("pip"))
             status[name] = result.installed
             if verbose:
                 if result.installed:
                     print(f"✓ {name} ({result.version or 'unknown version'})")
+                elif result.version:
+                    print(f"✗ {name} {result.version} is too old - {result.install_cmd}")
                 else:
                     print(f"✗ {name} - install with: {result.install_cmd}")
     
     # Raise error if required dependencies are missing
     if missing_required:
         missing_list = "\n".join(f"  - {d.name}: {d.install_cmd}" for d in missing_required)
-        raise ImportError(
-            f"Missing required dependencies:\n{missing_list}\n\n"
-            f"Install all with: pip install {' '.join(d.name for d in missing_required)}"
-        )
+        raise ImportError(f"Missing or outdated required dependencies:\n{missing_list}")
     
     return status

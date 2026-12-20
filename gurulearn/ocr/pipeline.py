@@ -190,6 +190,13 @@ class OCRPipeline:
             print("STEP 3: Merging datasets")
             print("=" * 60)
 
+        if not sources:
+            # Only real datasets: skip e.g. the "<name>_model" output folder
+            sources = sorted(
+                p for p in self.output_root.iterdir()
+                if p.is_dir() and p.name != output_name and (p / "data.yaml").exists()
+            )
+
         self.result.merge = merge_datasets(
             source_root=str(self.output_root),
             sources=[str(s) for s in sources] if sources else None,

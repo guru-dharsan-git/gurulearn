@@ -72,15 +72,18 @@ def _load_crops(
             continue
         ih, iw = img.shape[:2]
 
-        with open(lbl_path, "r") as f:
+        with open(lbl_path, "r", encoding="utf-8") as f:
             lines = [l.strip() for l in f if l.strip()]
 
         for line in lines:
             parts = line.split()
             if len(parts) < 5:
                 continue
-            cls_id = int(parts[0])
-            cx, cy, bw, bh = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+            try:
+                cls_id = int(float(parts[0]))
+                cx, cy, bw, bh = (float(v) for v in parts[1:5])
+            except ValueError:
+                continue  # malformed line
             x1 = max(0, int((cx - bw / 2) * iw))
             y1 = max(0, int((cy - bh / 2) * ih))
             x2 = min(iw, int((cx + bw / 2) * iw))
@@ -311,8 +314,12 @@ def shuffle_augment(
     random.seed(seed)
     np.random.seed(seed)
 
+    if num_output < 0 or doubles < 0:
+        raise ValueError("num_output and doubles must be non-negative")
     if doubles > num_output:
         raise ValueError(f"doubles ({doubles}) cannot exceed num_output ({num_output})")
+    if not (source_dir / "train" / "images").is_dir():
+        raise FileNotFoundError(f"No train/images folder in {source_dir}")
 
     # Discover classes
     class_names = load_class_names(source_dir / "data.yaml")
@@ -353,7 +360,7 @@ def shuffle_augment(
         canvas, labels = _compose_image(class_ids, crops_by_class, double_position=dbl_pos)
         fname = f"synth_dbl_{idx:06d}"
         cv2.imwrite(str(out_train_img / f"{fname}.jpg"), canvas, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        with open(out_train_lbl / f"{fname}.txt", "w") as f:
+        with open(out_train_lbl / f"{fname}.txt", "w", encoding="utf-8") as f:
             for cid, cx, cy, bw, bh in labels:
                 f.write(f"{cid} {cx:.10f} {cy:.10f} {bw:.10f} {bh:.10f}\n")
         idx += 1
@@ -364,7 +371,7 @@ def shuffle_augment(
         canvas, labels = _compose_image(class_ids, crops_by_class)
         fname = f"synth_nrm_{idx:06d}"
         cv2.imwrite(str(out_train_img / f"{fname}.jpg"), canvas, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        with open(out_train_lbl / f"{fname}.txt", "w") as f:
+        with open(out_train_lbl / f"{fname}.txt", "w", encoding="utf-8") as f:
             for cid, cx, cy, bw, bh in labels:
                 f.write(f"{cid} {cx:.10f} {cy:.10f} {bw:.10f} {bh:.10f}\n")
         idx += 1
@@ -401,7 +408,7 @@ def shuffle_augment(
 
     # 5. Write data.yaml
     yaml_path = output_dir / "data.yaml"
-    with open(yaml_path, "w") as f:
+    with open(yaml_path, "w", encoding="utf-8") as f:
         f.write("train: train/images\n")
         f.write("val: valid/images\n")
         f.write("test: test/images\n")

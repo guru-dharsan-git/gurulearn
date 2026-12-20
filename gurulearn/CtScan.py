@@ -6,7 +6,6 @@ Provides tools for medical image enhancement, denoising, and quality evaluation.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,26 @@ from typing import Any
 import cv2
 import numpy as np
 from scipy import ndimage
+
+
+def _imread_gray(path: str | Path) -> np.ndarray | None:
+    """Read an image as 8-bit grayscale; works with non-ASCII paths on Windows."""
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+
+
+def _imwrite(path: str | Path, image: np.ndarray) -> None:
+    """Write an image; works with non-ASCII paths on Windows."""
+    path = Path(path)
+    ok, buf = cv2.imencode(path.suffix or ".png", image)
+    if not ok:
+        raise ValueError(f"Could not encode image for {path}")
+    buf.tofile(str(path))
 
 
 @dataclass
@@ -78,9 +97,13 @@ class CTScanProcessor:
         clip_limit: float = 2.0, 
         tile_grid_size: tuple[int, int] = (8, 8)
     ):
-        self.kernel_size = kernel_size
-        self.clip_limit = clip_limit
-        self.tile_grid_size = tile_grid_size
+        if int(kernel_size) < 1:
+            raise ValueError(f"kernel_size must be >= 1, got {kernel_size}")
+        if clip_limit <= 0:
+            raise ValueError(f"clip_limit must be > 0, got {clip_limit}")
+        self.kernel_size = int(kernel_size)
+        self.clip_limit = float(clip_limit)
+        self.tile_grid_size = tuple(int(v) for v in tile_grid_size)
 
     def sharpen(self, image: np.ndarray) -> np.ndarray:
         """
@@ -125,6 +148,10 @@ class CTScanProcessor:
             clipLimit=self.clip_limit, 
             tileGridSize=self.tile_grid_size
         )
+        if image.ndim == 3:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if image.dtype not in (np.uint8, np.uint16):  # CLAHE only takes 8/16-bit
+            image = cv2.normalize(image, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
         return clahe.apply(image)
 
     def bilateral_denoise(self, image: np.ndarray, d: int = 9, sigma_color: float = 75, sigma_space: float = 75) -> np.ndarray:
@@ -155,10 +182,13 @@ class CTScanProcessor:
         Raises:
             ValueError: If image cannot be read
         """
-        image = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+        image = _imread_gray(image_path)
         if image is None:
             raise ValueError(f"Could not read the image: {image_path}")
+        return self.denoise_array(image)
 
+    def denoise_array(self, image: np.ndarray) -> np.ndarray:
+        """Apply the denoising pipeline to an image that is already loaded."""
         denoised = self.median_denoise(image)
         denoised = self.enhance_contrast(denoised)
         denoised = self.sharpen(denoised)
@@ -180,16 +210,18 @@ class CTScanProcessor:
         """
         if original is None or processed is None:
             raise ValueError("Original or processed image is None")
+        if original.shape != processed.shape:
+            raise ValueError(f"Shape mismatch: {original.shape} vs {processed.shape}")
 
         original_float = original.astype(np.float64)
         processed_float = processed.astype(np.float64)
 
         # Mean Squared Error
-        mse = float(np.mean((original_float - processed_float) ** 2) + 1e-10)
+        mse = float(np.mean((original_float - processed_float) ** 2))
         
-        # Peak Signal-to-Noise Ratio
-        max_pixel = 255.0
-        psnr = float(20 * np.log10(max_pixel / np.sqrt(mse)))
+        # Peak Signal-to-Noise Ratio (identical images -> infinite PSNR)
+        max_pixel = 65535.0 if original.dtype == np.uint16 else 255.0
+        psnr = float(20 * np.log10(max_pixel / np.sqrt(mse))) if mse > 0 else float("inf")
         
         # Signal-to-Noise Ratio
         signal_power = np.mean(processed_float ** 2)
@@ -232,7 +264,7 @@ class CTScanProcessor:
             raise ValueError("Original or processed image is None")
         
         comparison = np.hstack((original, processed))
-        cv2.imwrite(str(output_path), comparison)
+        _imwrite(output_path, comparison)
         return comparison
 
     def process_ct_scan(
@@ -269,17 +301,18 @@ class CTScanProcessor:
         # Create output directories
         output_folder.mkdir(parents=True, exist_ok=True)
         
-        if compare and comparison_folder:
+        # compare=True without a folder used to silently do nothing
+        if compare and comparison_folder is None:
+            comparison_folder = output_folder / "comparisons"
+        if compare:
             comparison_folder = Path(comparison_folder)
             comparison_folder.mkdir(parents=True, exist_ok=True)
 
-        # Read original image
-        original = cv2.imread(str(input_path), cv2.IMREAD_GRAYSCALE)
+        # Read the image once and process it
+        original = _imread_gray(input_path)
         if original is None:
             raise ValueError(f"Could not read the original image: {input_path}")
-        
-        # Process the image
-        processed = self.enhanced_denoise(input_path)
+        processed = self.denoise_array(original)
         metrics = self.evaluate_quality(original, processed)
 
         if verbose:
@@ -290,12 +323,11 @@ class CTScanProcessor:
         suffix = input_path.suffix if input_path.suffix.lower() in self.SUPPORTED_FORMATS else ".png"
         output_name = input_path.stem + "_denoised" + suffix
         output_path = output_folder / output_name
-        cv2.imwrite(str(output_path), processed)
+        _imwrite(output_path, processed)
         
         # Create comparison if requested
         comparison_path = None
-        if compare and comparison_folder:
-            comparison_folder = Path(comparison_folder)
+        if compare:
             comparison_name = input_path.stem + "_comparison" + suffix
             comparison_path = comparison_folder / comparison_name
             self.compare_images(original, processed, comparison_path)
@@ -330,10 +362,12 @@ class CTScanProcessor:
             List of ProcessingResult for each processed image
         """
         input_folder = Path(input_folder)
+        if not input_folder.is_dir():
+            raise FileNotFoundError(f"Input folder not found: {input_folder}")
         results = []
         
-        for file_path in input_folder.iterdir():
-            if file_path.suffix.lower() in self.SUPPORTED_FORMATS:
+        for file_path in sorted(input_folder.iterdir()):
+            if file_path.is_file() and file_path.suffix.lower() in self.SUPPORTED_FORMATS:
                 try:
                     result = self.process_ct_scan(
                         file_path,

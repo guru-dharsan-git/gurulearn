@@ -1,1 +1,22 @@
 .qodo
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Artifacts produced by running the library
+user_data/
+model_folder/
+faiss_langchain_db/
+trained_model.pth
+trained_model.json
+feature_importance.png

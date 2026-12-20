@@ -17,7 +17,7 @@ Modules:
 
 from __future__ import annotations
 
-__version__ = "5.1.0"
+__version__ = "6.0.1"  # keep in sync with pyproject.toml
 __author__ = "Guru Dharsan T"
 __email__ = "gurudharsan123@gmail.com"
 
@@ -57,6 +57,8 @@ __all__ = [
     "ImageClassifier",
     "MLModelAnalysis",
     "QAAgent",
+    "ocr",
+    "check_dependencies",
     "__version__",
 ]
 
@@ -95,7 +97,7 @@ def __getattr__(name: str):
 
 def __dir__():
     """Return list of public names for tab completion."""
-    return __all__ + list(_LAZY_IMPORTS.keys())
+    return sorted(set(__all__) | set(_LAZY_IMPORTS) | set(_LAZY_SUBMODULES))
 
 
 def check_dependencies(verbose: bool = True) -> dict[str, bool]:
@@ -108,45 +110,48 @@ def check_dependencies(verbose: bool = True) -> dict[str, bool]:
     Returns:
         Dictionary mapping dependency names to availability status
     """
+    # display name -> (import name, pip package name)
     dependencies = {
         # Core ML
-        "numpy": "numpy",
-        "pandas": "pandas", 
-        "scikit-learn": "sklearn",
+        "numpy": ("numpy", "numpy"),
+        "pandas": ("pandas", "pandas"),
+        "scikit-learn": ("sklearn", "scikit-learn"),
         
         # Deep Learning
-        "torch": "torch",
-        "torchvision": "torchvision",
-        "tensorflow": "tensorflow",
+        "torch": ("torch", "torch"),
+        "torchvision": ("torchvision", "torchvision"),
+        "tensorflow": ("tensorflow", "tensorflow"),
         
         # Computer Vision  
-        "opencv": "cv2",
-        "pillow": "PIL",
+        "opencv": ("cv2", "opencv-python-headless"),
+        "pillow": ("PIL", "pillow"),
+        "albumentations": ("albumentations", "albumentations"),
         
         # Audio
-        "librosa": "librosa",
+        "librosa": ("librosa", "librosa"),
         
         # LLM/RAG
-        "langchain": "langchain",
-        "langchain-ollama": "langchain_ollama",
-        "faiss": "faiss",
+        "langchain": ("langchain", "langchain"),
+        "langchain-community": ("langchain_community", "langchain-community"),
+        "langchain-ollama": ("langchain_ollama", "langchain-ollama"),
+        "faiss": ("faiss", "faiss-cpu"),
         
         # Visualization
-        "matplotlib": "matplotlib",
-        "seaborn": "seaborn",
-        "plotly": "plotly",
+        "matplotlib": ("matplotlib", "matplotlib"),
+        "seaborn": ("seaborn", "seaborn"),
+        "plotly": ("plotly", "plotly"),
     }
     
     status = {}
-    for name, import_name in dependencies.items():
+    for name, (import_name, pip_name) in dependencies.items():
         try:
             __import__(import_name)
             status[name] = True
             if verbose:
                 print(f"✓ {name}")
-        except ImportError:
+        except Exception:  # broken installs can raise more than ImportError
             status[name] = False
             if verbose:
-                print(f"✗ {name} (pip install {name})")
+                print(f"✗ {name} (pip install {pip_name})")
     
     return status

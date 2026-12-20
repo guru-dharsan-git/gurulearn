@@ -6,6 +6,7 @@ Provides training and inference for image classification using various backbone 
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, Subset
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torchvision import models, transforms
 from torchvision.models import (
@@ -30,6 +31,29 @@ from torchvision.models import (
     Inception_V3_Weights, DenseNet121_Weights, EfficientNet_B0_Weights,
     ConvNeXt_Tiny_Weights, ViT_B_16_Weights
 )
+
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
+# Input resolution each architecture expects
+_INPUT_SIZES: dict[str, tuple[int, int]] = {"inceptionv3": (299, 299)}
+
+
+def _make_grad_scaler():
+    """CUDA GradScaler across torch versions (torch.amp.GradScaler is torch>=2.3)."""
+    try:
+        return torch.amp.GradScaler("cuda")
+    except (AttributeError, TypeError):
+        return torch.cuda.amp.GradScaler()
+
+
+def _eval_transform(input_size: tuple[int, int]) -> transforms.Compose:
+    return transforms.Compose([
+        transforms.Resize(input_size),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+    ])
 
 
 ModelName = Literal[
@@ -68,39 +92,66 @@ class ImageDataset(Dataset):
         img_dir: str | Path | None = None,
         transform: transforms.Compose | None = None,
         img_column: str | None = None,
-        label_column: str | None = None
+        label_column: str | None = None,
+        classes: list[str] | None = None,
+        base_dir: str | Path | None = None,
+        image_size: tuple[int, int] = (224, 224),
     ):
         self.img_paths: list[str] = []
         self.labels: list[int] = []
         self.transform = transform
-        self.classes: list[str] = []
+        self.classes: list[str] = list(classes) if classes is not None else []
+        self.image_size = tuple(image_size)
 
         if dataframe is not None and img_column and label_column:
-            self._load_from_dataframe(dataframe, img_column, label_column)
+            self._load_from_dataframe(dataframe, img_column, label_column, base_dir)
         elif img_dir is not None:
             self._load_from_directory(Path(img_dir))
 
-    def _load_from_dataframe(self, df: pd.DataFrame, img_column: str, label_column: str) -> None:
+    def _load_from_dataframe(
+        self,
+        df: pd.DataFrame,
+        img_column: str,
+        label_column: str,
+        base_dir: str | Path | None = None,
+    ) -> None:
         """Load data from a DataFrame."""
-        self.img_paths = df[img_column].tolist()
-        self.classes = sorted(df[label_column].unique().tolist())
-        
+        for col in (img_column, label_column):
+            if col not in df.columns:
+                raise ValueError(f"Column '{col}' not found. Available: {list(df.columns)}")
+        df = df.dropna(subset=[img_column, label_column])
+        if not self.classes:
+            self.classes = sorted(str(c) for c in df[label_column].unique())
         label_to_idx = {label: idx for idx, label in enumerate(self.classes)}
-        self.labels = [label_to_idx[label] for label in df[label_column]]
+
+        for path, label in zip(df[img_column], df[label_column]):
+            path = Path(str(path))
+            # Relative paths are resolved against the CSV's folder when needed
+            if base_dir is not None and not path.is_absolute() and not path.exists():
+                path = Path(base_dir) / path
+            self.img_paths.append(str(path))
+            self.labels.append(label_to_idx[str(label)])
 
     def _load_from_directory(self, img_dir: Path) -> None:
         """Load data from a directory structure."""
-        self.classes = sorted([
+        if not img_dir.is_dir():
+            raise FileNotFoundError(f"Image directory not found: {img_dir}")
+        found = sorted([
             d.name for d in img_dir.iterdir() 
             if d.is_dir() and not d.name.startswith(".")
         ])
+        if not self.classes:
+            self.classes = found
         
         label_to_idx = {label: idx for idx, label in enumerate(self.classes)}
         
-        for label in self.classes:
+        for label in found:
+            if label not in label_to_idx:
+                print(f"Warning: skipping folder '{label}' (not a training class)")
+                continue
             label_dir = img_dir / label
-            for img_file in label_dir.iterdir():
-                if img_file.suffix.lower() in self.SUPPORTED_FORMATS:
+            for img_file in sorted(label_dir.iterdir()):
+                if img_file.is_file() and img_file.suffix.lower() in self.SUPPORTED_FORMATS:
                     self.img_paths.append(str(img_file))
                     self.labels.append(label_to_idx[label])
 
@@ -120,8 +171,8 @@ class ImageDataset(Dataset):
             return image, torch.tensor(label, dtype=torch.long)
         except Exception as e:
             print(f"Error loading {img_path}: {e}")
-            # Return a placeholder
-            placeholder = torch.zeros((3, 224, 224))
+            # Return a placeholder of the size the model expects
+            placeholder = torch.zeros((3, *self.image_size))
             return placeholder, torch.tensor(self.labels[idx], dtype=torch.long)
 
 
@@ -147,6 +198,21 @@ class ImageClassifier:
         self.model: nn.Module | None = None
         self.input_size = (224, 224)
         self.transform: transforms.Compose | None = None
+        self.model_name: str | None = None
+
+    @staticmethod
+    def _split_indices(labels: list[int], val_fraction: float = 0.2,
+                       seed: int = 42) -> tuple[list[int], list[int]]:
+        """Stratified train/validation split of sample indices."""
+        idx = list(range(len(labels)))
+        if len(idx) < 2:
+            return idx, []
+        counts = np.bincount(labels)
+        n_val = max(1, int(round(val_fraction * len(idx))))
+        stratify = labels if counts[counts > 0].min() >= 2 and n_val >= len(counts[counts > 0]) else None
+        train_idx, val_idx = train_test_split(idx, test_size=n_val, random_state=seed,
+                                              stratify=stratify)
+        return list(train_idx), list(val_idx)
 
     def _get_optimal_workers(self) -> int:
         """Get optimal number of dataloader workers for the platform."""
@@ -173,16 +239,16 @@ class ImageClassifier:
             nn.Linear(512, num_classes)
         )
 
-    def _build_vgg16(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.vgg16(weights=VGG16_Weights.IMAGENET1K_V1)
+    def _build_vgg16(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.vgg16(weights=VGG16_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.features.parameters():
                 param.requires_grad = False
         model.classifier[-1] = nn.Linear(4096, num_classes)
         return model
 
-    def _build_resnet50(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.resnet50(weights=ResNet50_Weights.IMAGENET1K_V1)
+    def _build_resnet50(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.resnet50(weights=ResNet50_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.parameters():
                 param.requires_grad = False
@@ -197,51 +263,57 @@ class ImageClassifier:
             param.requires_grad = True
         return model
 
-    def _build_mobilenet(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V1)
+    def _build_mobilenet(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.features.parameters():
                 param.requires_grad = False
         model.classifier[-1] = nn.Linear(model.last_channel, num_classes)
         return model
 
-    def _build_inceptionv3(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.inception_v3(weights=Inception_V3_Weights.IMAGENET1K_V1, aux_logits=False)
+    def _build_inceptionv3(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        # Pretrained Inception weights require aux_logits=True at build time;
+        # passing aux_logits=False raises in torchvision. Drop the aux head after.
+        if pretrained:
+            model = models.inception_v3(weights=Inception_V3_Weights.IMAGENET1K_V1)
+        else:
+            model = models.inception_v3(weights=None, aux_logits=True, init_weights=False)
+        model.aux_logits = False
+        model.AuxLogits = None
         if not finetune:
             for param in model.parameters():
                 param.requires_grad = False
         model.fc = nn.Linear(model.fc.in_features, num_classes)
         for param in model.fc.parameters():
             param.requires_grad = True
-        self.input_size = (299, 299)  # InceptionV3 requires larger input
         return model
 
-    def _build_densenet(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.densenet121(weights=DenseNet121_Weights.IMAGENET1K_V1)
+    def _build_densenet(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.densenet121(weights=DenseNet121_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.features.parameters():
                 param.requires_grad = False
         model.classifier = nn.Linear(model.classifier.in_features, num_classes)
         return model
 
-    def _build_efficientnet(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.efficientnet_b0(weights=EfficientNet_B0_Weights.IMAGENET1K_V1)
+    def _build_efficientnet(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.efficientnet_b0(weights=EfficientNet_B0_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.features.parameters():
                 param.requires_grad = False
         model.classifier[-1] = nn.Linear(model.classifier[-1].in_features, num_classes)
         return model
 
-    def _build_convnext(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1)
+    def _build_convnext(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.features.parameters():
                 param.requires_grad = False
         model.classifier[-1] = nn.Linear(model.classifier[-1].in_features, num_classes)
         return model
 
-    def _build_vit(self, num_classes: int, finetune: bool) -> nn.Module:
-        model = models.vit_b_16(weights=ViT_B_16_Weights.IMAGENET1K_V1)
+    def _build_vit(self, num_classes: int, finetune: bool, pretrained: bool = True) -> nn.Module:
+        model = models.vit_b_16(weights=ViT_B_16_Weights.IMAGENET1K_V1 if pretrained else None)
         if not finetune:
             for param in model.parameters():
                 param.requires_grad = False
@@ -255,34 +327,40 @@ class ImageClassifier:
         num_classes: int, 
         dataset_size: int, 
         model_name: ModelName | None = None,
-        finetune: bool = False
+        finetune: bool = False,
+        pretrained: bool = True,
     ) -> nn.Module:
         """Select and build the appropriate model."""
-        # Auto-select based on dataset size if not specified
         if model_name is None:
-            if dataset_size < 1000:
-                model_name = "simple_cnn"
-            elif dataset_size < 5000:
-                model_name = "mobilenet"
-            else:
-                model_name = "resnet50"
+            model_name = self._auto_model_name(dataset_size)
 
         builders = {
             "simple_cnn": lambda: self._build_simple_cnn(num_classes),
-            "vgg16": lambda: self._build_vgg16(num_classes, finetune),
-            "resnet50": lambda: self._build_resnet50(num_classes, finetune),
-            "mobilenet": lambda: self._build_mobilenet(num_classes, finetune),
-            "inceptionv3": lambda: self._build_inceptionv3(num_classes, finetune),
-            "densenet": lambda: self._build_densenet(num_classes, finetune),
-            "efficientnet": lambda: self._build_efficientnet(num_classes, finetune),
-            "convnext": lambda: self._build_convnext(num_classes, finetune),
-            "vit": lambda: self._build_vit(num_classes, finetune),
+            "vgg16": lambda: self._build_vgg16(num_classes, finetune, pretrained),
+            "resnet50": lambda: self._build_resnet50(num_classes, finetune, pretrained),
+            "mobilenet": lambda: self._build_mobilenet(num_classes, finetune, pretrained),
+            "inceptionv3": lambda: self._build_inceptionv3(num_classes, finetune, pretrained),
+            "densenet": lambda: self._build_densenet(num_classes, finetune, pretrained),
+            "efficientnet": lambda: self._build_efficientnet(num_classes, finetune, pretrained),
+            "convnext": lambda: self._build_convnext(num_classes, finetune, pretrained),
+            "vit": lambda: self._build_vit(num_classes, finetune, pretrained),
         }
         
         if model_name not in builders:
             raise ValueError(f"Unknown model: {model_name}. Available: {list(builders.keys())}")
         
+        self.model_name = model_name
+        self.input_size = _INPUT_SIZES.get(model_name, (224, 224))
         return builders[model_name]().to(self.device)
+
+    @staticmethod
+    def _auto_model_name(dataset_size: int) -> str:
+        """Pick an architecture from the dataset size."""
+        if dataset_size < 1000:
+            return "simple_cnn"
+        if dataset_size < 5000:
+            return "mobilenet"
+        return "resnet50"
 
     def _train_epoch(
         self,
@@ -290,7 +368,7 @@ class ImageClassifier:
         loader: DataLoader,
         criterion: nn.Module,
         optimizer: optim.Optimizer,
-        scaler: torch.amp.GradScaler | None = None
+        scaler: Any | None = None
     ) -> tuple[float, float]:
         """Train for one epoch."""
         model.train()
@@ -303,8 +381,8 @@ class ImageClassifier:
             optimizer.zero_grad()
 
             # Mixed precision training
-            if scaler and self.device.type == "cuda":
-                with torch.amp.autocast(device_type="cuda"):
+            if scaler is not None and self.device.type == "cuda":
+                with torch.autocast(device_type="cuda"):
                     outputs = model(inputs)
                     loss = criterion(outputs, labels)
                 scaler.scale(loss).backward()
@@ -321,7 +399,7 @@ class ImageClassifier:
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
 
-        return running_loss / len(loader), correct / total
+        return running_loss / max(len(loader), 1), correct / max(total, 1)
 
     def _evaluate(
         self,
@@ -330,6 +408,8 @@ class ImageClassifier:
         criterion: nn.Module
     ) -> tuple[float, float]:
         """Evaluate model on a dataset."""
+        if len(loader) == 0:
+            return float("nan"), float("nan")
         model.eval()
         running_loss = 0.0
         correct = 0
@@ -346,7 +426,7 @@ class ImageClassifier:
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
 
-        return running_loss / len(loader), correct / total
+        return running_loss / max(len(loader), 1), correct / max(total, 1)
 
     def train(
         self,
@@ -385,54 +465,66 @@ class ImageClassifier:
         Returns:
             Tuple of (trained model, training history)
         """
-        # Data transforms
+        # 1. Index the data (transforms are attached once the input size is known)
+        if csv_file:
+            if not img_column or not label_column:
+                raise ValueError("img_column and label_column are required with csv_file")
+            df = pd.read_csv(csv_file)
+            base_dir = Path(csv_file).resolve().parent
+            full = ImageDataset(dataframe=df, img_column=img_column,
+                                label_column=label_column, base_dir=base_dir)
+            self.classes = full.classes
+            train_idx, val_idx = self._split_indices(full.labels)
+            train_base = full
+            val_base = ImageDataset(dataframe=df, img_column=img_column,
+                                    label_column=label_column, base_dir=base_dir,
+                                    classes=self.classes)
+        else:
+            if not train_dir:
+                raise ValueError("Either train_dir or csv_file must be provided")
+            train_base = ImageDataset(img_dir=train_dir)
+            self.classes = train_base.classes
+            if test_dir and Path(test_dir).exists():
+                # Use the training class list so label ids line up
+                val_base = ImageDataset(img_dir=test_dir, classes=self.classes)
+                train_idx = list(range(len(train_base)))
+                val_idx = list(range(len(val_base)))
+            else:
+                val_base = ImageDataset(img_dir=train_dir, classes=self.classes)
+                train_idx, val_idx = self._split_indices(train_base.labels)
+
+        if len(train_idx) == 0:
+            raise ValueError("No training images found!")
+        if len(self.classes) < 2:
+            raise ValueError(f"Need at least 2 classes, found {len(self.classes)}: {self.classes}")
+
+        # 2. Pick the architecture; this fixes the input size (e.g. 299 for Inception)
+        if model_name is None:
+            model_name = self._auto_model_name(len(train_idx))
+        self.input_size = _INPUT_SIZES.get(model_name, (224, 224))
+
+        # 3. Transforms: augmentation for training only
         self.transform = transforms.Compose([
             transforms.Resize(self.input_size),
             transforms.RandomHorizontalFlip(),
             transforms.RandomRotation(10),
             transforms.ColorJitter(brightness=0.2, contrast=0.2),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)
         ])
-        
-        val_transform = transforms.Compose([
-            transforms.Resize(self.input_size),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        ])
+        val_transform = _eval_transform(self.input_size)
+        train_base.transform, train_base.image_size = self.transform, self.input_size
+        val_base.transform, val_base.image_size = val_transform, self.input_size
 
-        # Load data
-        if csv_file:
-            df = pd.read_csv(csv_file)
-            train_df, val_df = train_test_split(df, test_size=0.2, random_state=42)
-            train_dataset = ImageDataset(dataframe=train_df, transform=self.transform,
-                                         img_column=img_column, label_column=label_column)
-            val_dataset = ImageDataset(dataframe=val_df, transform=val_transform,
-                                       img_column=img_column, label_column=label_column)
-            self.classes = train_dataset.classes
-        else:
-            if not train_dir:
-                raise ValueError("Either train_dir or csv_file must be provided")
-            
-            train_dataset = ImageDataset(img_dir=train_dir, transform=self.transform)
-            self.classes = train_dataset.classes
-            
-            if test_dir and Path(test_dir).exists():
-                val_dataset = ImageDataset(img_dir=test_dir, transform=val_transform)
-            else:
-                train_size = int(0.8 * len(train_dataset))
-                val_size = len(train_dataset) - train_size
-                train_dataset, val_dataset = torch.utils.data.random_split(
-                    train_dataset, [train_size, val_size],
-                    generator=torch.Generator().manual_seed(42)
-                )
-
-        if len(train_dataset) == 0:
-            raise ValueError("No training images found!")
+        train_dataset = Subset(train_base, train_idx)
+        val_dataset = Subset(val_base, val_idx)
 
         num_workers = self._get_optimal_workers()
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+        pin = self.device.type == "cuda"
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
+                                  num_workers=num_workers, pin_memory=pin)
+        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
+                                num_workers=num_workers, pin_memory=pin)
 
         print(f"Device: {self.device}")
         print(f"Training samples: {len(train_dataset)}")
@@ -452,7 +544,7 @@ class ImageClassifier:
         scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3)
         
         # Mixed precision scaler
-        scaler = torch.amp.GradScaler() if use_amp and self.device.type == "cuda" else None
+        scaler = _make_grad_scaler() if use_amp and self.device.type == "cuda" else None
 
         # Training loop
         history = TrainingHistory()
@@ -461,24 +553,30 @@ class ImageClassifier:
         for epoch in range(epochs):
             train_loss, train_acc = self._train_epoch(self.model, train_loader, criterion, optimizer, scaler)
             val_loss, val_acc = self._evaluate(self.model, val_loader, criterion)
+            has_val = not np.isnan(val_acc)
             
-            scheduler.step(val_loss)
+            scheduler.step(val_loss if has_val else train_loss)
             
             history.train_loss.append(train_loss)
             history.train_acc.append(train_acc)
             history.val_loss.append(val_loss)
             history.val_acc.append(val_acc)
             
-            if val_acc > history.best_val_acc:
-                history.best_val_acc = val_acc
-                best_model_state = self.model.state_dict().copy()
+            score = val_acc if has_val else train_acc
+            if best_model_state is None or score > history.best_val_acc:
+                history.best_val_acc = score
+                # Deep copy: state_dict() returns live references to the
+                # weights, so a shallow .copy() keeps changing as training runs.
+                best_model_state = {
+                    k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()
+                }
             
             print(f"Epoch {epoch+1}/{epochs} - "
                   f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f} - "
                   f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}")
 
         # Load best weights
-        if best_model_state:
+        if best_model_state is not None:
             self.model.load_state_dict(best_model_state)
             print(f"\nBest validation accuracy: {history.best_val_acc:.4f}")
 
@@ -527,7 +625,9 @@ class ImageClassifier:
                 all_labels.extend(labels.numpy())
                 all_preds.extend(preds.cpu().numpy())
         
-        cm = confusion_matrix(all_labels, all_preds)
+        if not all_labels:
+            return
+        cm = confusion_matrix(all_labels, all_preds, labels=list(range(len(self.classes))))
         plt.figure(figsize=(10, 8))
         disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=self.classes)
         disp.plot(cmap="Blues")
@@ -546,10 +646,11 @@ class ImageClassifier:
         # Save metadata
         info = {
             "classes": self.classes,
-            "input_size": list(self.input_size)
+            "input_size": list(self.input_size),
+            "model_name": self.model_name,
         }
         info_path = save_path.with_suffix(".json")
-        with open(info_path, "w") as f:
+        with open(info_path, "w", encoding="utf-8") as f:
             json.dump(info, f, indent=2)
         
         print(f"Model saved to {save_path}")
@@ -575,23 +676,41 @@ class ImageClassifier:
         info_path = model_path.with_suffix(".json")
         
         if info_path.exists():
-            with open(info_path) as f:
+            with open(info_path, encoding="utf-8") as f:
                 info = json.load(f)
             self.classes = info["classes"]
-            self.input_size = tuple(info["input_size"])
             num_classes = len(self.classes)
+            model_name = model_name or info.get("model_name")
         elif num_classes is None:
             raise ValueError("num_classes required when metadata file is not available")
-        
-        self.model = self._select_model(num_classes, 1000, model_name)
-        self.model.load_state_dict(torch.load(model_path, map_location=self.device, weights_only=True))
+
+        state_dict = torch.load(model_path, map_location=self.device, weights_only=True)
+
+        if model_name is not None:
+            candidates = [model_name]
+        else:
+            # Files saved by older versions did not record the architecture:
+            # find the one whose weights match.
+            candidates = ["simple_cnn", "mobilenet", "resnet50", "vgg16", "inceptionv3",
+                          "densenet", "efficientnet", "convnext", "vit"]
+
+        last_error: Exception | None = None
+        for candidate in candidates:
+            try:
+                # No need to download ImageNet weights: they are overwritten
+                model = self._select_model(num_classes, 0, candidate, pretrained=False)
+                model.load_state_dict(state_dict)
+            except (RuntimeError, ValueError) as e:
+                last_error = e
+                continue
+            self.model = model
+            break
+        else:
+            raise RuntimeError(
+                f"Could not load weights from {model_path} into {candidates}: {last_error}"
+            )
         self.model.eval()
-        
-        self.transform = transforms.Compose([
-            transforms.Resize(self.input_size),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        ])
+        self.transform = _eval_transform(self.input_size)
         
         print(f"Model loaded from {model_path}")
         return self.model
@@ -619,28 +738,27 @@ class ImageClassifier:
         if image_path is None and image is None:
             raise ValueError("Either image_path or image must be provided")
         
-        if image_path:
-            image = Image.open(image_path).convert("RGB")
+        if image_path is not None:
+            image = Image.open(image_path)
+        image = image.convert("RGB")  # grayscale / RGBA / palette images
         
-        if self.transform is None:
-            self.transform = transforms.Compose([
-                transforms.Resize(self.input_size),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-            ])
-        
-        input_tensor = self.transform(image).unsqueeze(0).to(self.device)
+        # Always predict with the deterministic eval transform: self.transform
+        # holds the random training augmentation right after train().
+        eval_tf = _eval_transform(self.input_size)
+        input_tensor = eval_tf(image).unsqueeze(0).to(self.device)
         
         self.model.eval()
         with torch.no_grad():
             output = self.model(input_tensor)
             probabilities = torch.nn.functional.softmax(output, dim=1)[0]
         
-        top_probs, top_indices = torch.topk(probabilities, min(top_k, len(self.classes)))
+        top_probs, top_indices = torch.topk(
+            probabilities, max(1, min(top_k, probabilities.numel()))
+        )
         
         top_predictions = []
         for prob, idx in zip(top_probs.cpu().numpy(), top_indices.cpu().numpy()):
-            class_name = self.classes[idx] if self.classes else f"Class {idx}"
+            class_name = self.classes[idx] if idx < len(self.classes) else f"Class {idx}"
             top_predictions.append((class_name, float(prob)))
         
         best_class, best_prob = top_predictions[0]
@@ -667,13 +785,15 @@ class ImageClassifier:
         self.model.eval()
         dummy_input = torch.randn(1, 3, *self.input_size).to(self.device)
         
-        torch.onnx.export(
-            self.model,
-            dummy_input,
-            str(save_path),
+        kwargs: dict[str, Any] = dict(
             opset_version=opset_version,
             input_names=["input"],
             output_names=["output"],
-            dynamic_axes={"input": {0: "batch_size"}, "output": {0: "batch_size"}}
+            dynamic_axes={"input": {0: "batch_size"}, "output": {0: "batch_size"}},
         )
+        # torch>=2.9 defaults to the dynamo exporter, which needs onnxscript
+        # and ignores dynamic_axes; keep the classic exporter.
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            kwargs["dynamo"] = False
+        torch.onnx.export(self.model, dummy_input, str(save_path), **kwargs)
         print(f"ONNX model exported to {save_path}")

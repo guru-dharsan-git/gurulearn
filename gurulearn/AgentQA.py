@@ -7,7 +7,6 @@ to answer questions based on provided data.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -16,7 +15,19 @@ import pandas as pd
 from langchain_ollama import OllamaLLM, OllamaEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import PromptTemplate
+
+
+def _is_missing(value: Any) -> bool:
+    """True for None / NaN / NA; False for anything else (containers included)."""
+    if value is None:
+        return True
+    if isinstance(value, (list, tuple, dict, set)):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):  # array-likes
+        return False
 
 
 class QueryResult(TypedDict):
@@ -99,6 +110,11 @@ Provide a clear and concise answer.
             )
         elif data is not None:
             documents = self._prepare_documents(data, page_content_fields, metadata_fields)
+            if not documents:
+                raise ValueError(
+                    "No documents to index: check page_content_fields "
+                    f"({page_content_fields!r}) against your data's columns."
+                )
             self.vector_store = FAISS.from_documents(
                 documents=documents,
                 embedding=self.embeddings
@@ -116,9 +132,14 @@ Provide a clear and concise answer.
         # Set up LLM
         self.model = OllamaLLM(model=llm_model)
         
-        # Set up prompt
+        # Set up prompt. OllamaLLM is a plain text-completion model, so use a
+        # string PromptTemplate (a ChatPromptTemplate would be rendered as
+        # "Human: ..." text).
         template = prompt_template or self.DEFAULT_TEMPLATE
-        self.prompt = ChatPromptTemplate.from_template(template)
+        self.prompt = PromptTemplate.from_template(template)
+        missing = {"question"} - set(self.prompt.input_variables)
+        if missing:
+            raise ValueError("prompt_template must contain a {question} placeholder")
         
         # Create chain
         self.chain = self.prompt | self.model
@@ -140,15 +161,24 @@ Provide a clear and concise answer.
         
         # Normalize content fields
         if isinstance(page_content_fields, str):
-            page_content_fields = [page_content_fields]
+            page_content_fields = [page_content_fields] if page_content_fields else []
+        if not page_content_fields:
+            raise ValueError("page_content_fields must name at least one field")
+
+        # Continue ids after documents that are already indexed
+        start = getattr(getattr(self, "vector_store", None), "index", None)
+        offset = start.ntotal if start is not None else 0
         
-        for i, item in enumerate(data_list):
+        for i, item in enumerate(data_list, start=offset):
             # Combine content fields
             content_parts = []
             for field in page_content_fields:
-                value = item.get(field, "")
-                if value and pd.notna(value):
-                    content_parts.append(str(value))
+                value = item.get(field)
+                if _is_missing(value):
+                    continue
+                text = str(value).strip()
+                if text:
+                    content_parts.append(text)
             
             content = " ".join(content_parts)
             
@@ -162,8 +192,14 @@ Provide a clear and concise answer.
                     if field in item:
                         value = item[field]
                         # Convert to JSON-serializable type
-                        if pd.notna(value):
-                            metadata[field] = str(value) if not isinstance(value, (int, float, bool)) else value
+                        if _is_missing(value):
+                            continue
+                        if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+                            try:
+                                value = value.item()  # numpy scalar -> Python scalar
+                            except (ValueError, TypeError):
+                                pass
+                        metadata[field] = value if isinstance(value, (int, float, bool, str)) else str(value)
             
             documents.append(Document(page_content=content, metadata=metadata))
         
@@ -187,6 +223,8 @@ Provide a clear and concise answer.
             Number of documents added
         """
         documents = self._prepare_documents(data, page_content_fields, metadata_fields)
+        if not documents:
+            return 0
         self.vector_store.add_documents(documents)
         
         # Save updated index
@@ -234,6 +272,9 @@ Provide a clear and concise answer.
             "question": question
         })
         
+        # Chat models return a message object; plain LLMs return a string
+        result = getattr(result, "content", result)
+
         if return_sources:
             return QueryResult(
                 answer=result,

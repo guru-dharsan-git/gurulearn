@@ -10,13 +10,13 @@ Refactored from ss-supplier.ipynb.
 
 from __future__ import annotations
 
-import ast
+import inspect
+import io
 import json
 import os
 import platform
 import random
 import sys
-import tempfile
 import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -64,26 +64,26 @@ def save_guruocr(
     if path.suffix != ".guruocr":
         path = path.with_suffix(".guruocr")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        weights_path = Path(tmp) / "weights.pth"
-        meta_path = Path(tmp) / "metadata.json"
+    meta = {
+        "version": _GURUOCR_VERSION,
+        "class_names": class_names,
+        "num_classes": len(class_names),
+        "img_h": img_h,
+        "img_w": img_w,
+        "hidden": hidden,
+        "num_layers": num_layers,
+    }
+    buffer = io.BytesIO()
+    torch.save({k: v.detach().cpu() for k, v in state_dict.items()}, buffer)
 
-        torch.save(state_dict, weights_path)
-
-        meta = {
-            "version": _GURUOCR_VERSION,
-            "class_names": class_names,
-            "num_classes": len(class_names),
-            "img_h": img_h,
-            "img_w": img_w,
-            "hidden": hidden,
-            "num_layers": num_layers,
-        }
-        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.write(weights_path, "weights.pth")
-            zf.write(meta_path, "metadata.json")
+    # Write to a temp file then rename, so an interrupted save never leaves
+    # a corrupt best_model.guruocr behind.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("weights.pth", buffer.getvalue())
+        zf.writestr("metadata.json", json.dumps(meta, indent=2))
+    os.replace(tmp_path, path)
 
     return path
 
@@ -98,15 +98,20 @@ def load_guruocr(path: str | Path) -> Tuple[dict, dict]:
     import torch  # lazy
 
     path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Model file not found: {path}")
+    # Read members in memory instead of extracting: no temp files and no
+    # path-traversal risk from crafted archives.
     with zipfile.ZipFile(path, "r") as zf:
-        with tempfile.TemporaryDirectory() as tmp:
-            zf.extractall(tmp)
-            state_dict = torch.load(
-                Path(tmp) / "weights.pth",
-                map_location="cpu",
-                weights_only=True,
-            )
-            meta = json.loads((Path(tmp) / "metadata.json").read_text(encoding="utf-8"))
+        names = set(zf.namelist())
+        if not {"weights.pth", "metadata.json"} <= names:
+            raise ValueError(f"{path} is not a valid .guruocr file (missing weights or metadata)")
+        meta = json.loads(zf.read("metadata.json").decode("utf-8"))
+        state_dict = torch.load(
+            io.BytesIO(zf.read("weights.pth")),
+            map_location="cpu",
+            weights_only=True,
+        )
 
     return state_dict, meta
 
@@ -171,6 +176,10 @@ def _build_vgg_ocr(num_classes: int, hidden: int = 256, num_layers: int = 3):
 
         def forward(self, x):
             conv = self.cnn(x)
+            if conv.size(2) != 1:
+                # Heights other than 48-63 px leave more than one row; pool
+                # it away instead of failing (or silently mis-shaping) later.
+                conv = F.adaptive_avg_pool2d(conv, (1, conv.size(3)))
             conv = conv.squeeze(2).permute(0, 2, 1)
             rnn_out, _ = self.rnn(conv)
             out = self.fc(rnn_out)
@@ -203,11 +212,15 @@ def _parse_yolo_to_ids(label_path: str, num_tokens: int) -> List[int]:
     with open(label_path, encoding="utf-8") as f:
         for line in f:
             parts = line.strip().split()
-            if len(parts) >= 2:
-                cls = int(parts[0])
+            if len(parts) < 2:
+                continue
+            try:
+                cls = int(float(parts[0]))  # some exporters write "3.0"
                 x = float(parts[1])
-                if 0 <= cls < num_tokens:
-                    boxes.append((cls, x))
+            except ValueError:
+                continue  # skip malformed lines instead of crashing
+            if 0 <= cls < num_tokens:
+                boxes.append((cls, x))
     boxes.sort(key=lambda b: b[1])
     return [cls for cls, _ in boxes]
 
@@ -397,6 +410,23 @@ def _compute_metrics(preds, labels, lengths) -> Tuple[float, float]:
 #  Augmentation builders
 # ---------------------------------------------------------------------------
 
+def _affine(A, shift: float, scale: float, rotate: float, p: float):
+    """Small affine jitter that works on albumentations 1.x and 2.x.
+
+    ``ShiftScaleRotate`` is deprecated in 2.x, and ``Affine`` renamed its
+    ``mode`` argument to ``border_mode``.
+    """
+    params = inspect.signature(A.Affine.__init__).parameters
+    border_key = "border_mode" if "border_mode" in params else "mode"
+    return A.Affine(
+        translate_percent=(-shift, shift),
+        scale=(1 - scale, 1 + scale),
+        rotate=(-rotate, rotate),
+        p=p,
+        **{border_key: cv2.BORDER_REPLICATE},
+    )
+
+
 def _build_augmentations(img_h: int, img_w: int):
     """Build train/strong/val augmentation pipelines."""
     import albumentations as A
@@ -404,11 +434,8 @@ def _build_augmentations(img_h: int, img_w: int):
 
     train_aug = A.Compose([
         A.Resize(img_h, img_w),
-        A.ShiftScaleRotate(
-            shift_limit=0.03, scale_limit=0.05, rotate_limit=3,
-            border_mode=cv2.BORDER_REPLICATE, p=0.5,
-        ),
-        A.GaussianBlur(blur_limit=3, p=0.2),
+        _affine(A, shift=0.03, scale=0.05, rotate=3, p=0.5),
+        A.GaussianBlur(blur_limit=(3, 3), p=0.2),
         A.RandomBrightnessContrast(
             brightness_limit=0.15, contrast_limit=0.15, p=0.3,
         ),
@@ -418,11 +445,8 @@ def _build_augmentations(img_h: int, img_w: int):
 
     strong_aug = A.Compose([
         A.Resize(img_h, img_w),
-        A.ShiftScaleRotate(
-            shift_limit=0.05, scale_limit=0.08, rotate_limit=5,
-            border_mode=cv2.BORDER_REPLICATE, p=0.6,
-        ),
-        A.GaussianBlur(blur_limit=3, p=0.3),
+        _affine(A, shift=0.05, scale=0.08, rotate=5, p=0.6),
+        A.GaussianBlur(blur_limit=(3, 3), p=0.3),
         A.RandomBrightnessContrast(
             brightness_limit=0.2, contrast_limit=0.2, p=0.4,
         ),
@@ -486,6 +510,14 @@ class OCRTrainer:
         focus_tokens: Optional[List[str]] = None,
         seed: int = 42,
     ):
+        if img_h < 48:
+            raise ValueError(
+                f"img_h must be at least 48 (the CNN downsamples height by 16 and "
+                f"then needs 3 rows); got {img_h}"
+            )
+        if img_w < 32:
+            raise ValueError(f"img_w must be at least 32; got {img_w}")
+
         self.data_dir = Path(data_dir).resolve()
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -569,21 +601,24 @@ class OCRTrainer:
         # Safe workers
         num_workers = self._safe_num_workers(num_workers)
 
-        # GradScaler — handle API differences across torch versions
-        try:
-            from torch.amp import GradScaler
-            scaler = GradScaler("cuda")
-        except (ImportError, TypeError):
-            from torch.cuda.amp import GradScaler
-            scaler = GradScaler()
-
         random.seed(self.seed)
         np.random.seed(self.seed)
         torch.manual_seed(self.seed)
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if torch.cuda.is_available():
+        use_cuda = self.device.type == "cuda"
+        if use_cuda:
             torch.cuda.manual_seed_all(self.seed)
+
+        # Mixed precision only on CUDA. On CPU, autocast would run the LSTM
+        # and CTC in bfloat16, which is slow and hurts accuracy.
+        # torch.amp.GradScaler only exists on torch>=2.3.
+        try:
+            from torch.amp import GradScaler
+            scaler = GradScaler("cuda", enabled=use_cuda)
+        except (ImportError, TypeError):
+            from torch.cuda.amp import GradScaler
+            scaler = GradScaler(enabled=use_cuda)
 
         if verbose:
             print(f"Device: {self.device}")
@@ -597,6 +632,12 @@ class OCRTrainer:
             raise RuntimeError("No training samples found!")
         if verbose:
             print(f"Train: {len(train_samples)}, Valid: {len(valid_samples)}")
+        if not valid_samples:
+            print("Warning: no 'valid' split found; selecting the best model on training metrics.")
+        max_label = max(len(s["ids"]) for s in train_samples)
+        if self.img_w // 4 < 2 * max_label:
+            print(f"Warning: img_w={self.img_w} gives {self.img_w // 4} time steps but labels "
+                  f"have up to {max_label} tokens; CTC may fail on long or repeated labels.")
 
         # Build augmentations
         try:
@@ -624,12 +665,12 @@ class OCRTrainer:
         train_loader = DataLoader(
             train_ds, batch_size, shuffle=True,
             collate_fn=ocr_collate_fn,
-            pin_memory=True, num_workers=num_workers,
+            pin_memory=use_cuda, num_workers=num_workers,
         )
         val_loader = DataLoader(
             val_ds, batch_size, shuffle=False,
             collate_fn=ocr_collate_fn,
-            pin_memory=True, num_workers=num_workers,
+            pin_memory=use_cuda, num_workers=num_workers,
         )
 
         # Model
@@ -649,6 +690,8 @@ class OCRTrainer:
         scheduler = ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=3)
 
         best_acc = 0.0
+        best_key: Optional[Tuple[float, float]] = None
+        best_state: Optional[dict] = None
         no_improve = 0
         self.history = TrainHistory()
 
@@ -663,13 +706,15 @@ class OCRTrainer:
                 labels = labels.to(self.device)
                 optimizer.zero_grad()
 
-                with torch.amp.autocast(self.device.type):
+                with torch.autocast(device_type=self.device.type, enabled=use_cuda):
                     out = self.model(imgs)
-                    out_t = out.permute(1, 0, 2)
-                    input_lens = torch.full(
-                        (out_t.size(1),), out_t.size(0), dtype=torch.long
-                    )
-                    loss = criterion(out_t, labels, input_lens, lens)
+                # CTC loss in float32 for numerical stability
+                out = out.float()
+                out_t = out.permute(1, 0, 2)
+                input_lens = torch.full(
+                    (out_t.size(1),), out_t.size(0), dtype=torch.long
+                )
+                loss = criterion(out_t, labels, input_lens, lens)
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -708,10 +753,13 @@ class OCRTrainer:
                     all_labels.extend(labels.cpu())
                     all_lens.extend(lens.cpu())
 
-            val_loss = total_loss / max(len(val_loader), 1)
-            val_acc, val_cer = _compute_metrics(
-                all_preds, all_labels, all_lens
-            )
+            if valid_samples:
+                val_loss = total_loss / max(len(val_loader), 1)
+                val_acc, val_cer = _compute_metrics(
+                    all_preds, all_labels, all_lens
+                )
+            else:
+                val_loss, val_acc, val_cer = train_loss, train_acc, train_cer
             scheduler.step(val_acc)
 
             self.history.train_loss.append(train_loss)
@@ -726,8 +774,17 @@ class OCRTrainer:
                     f"Val: loss={val_loss:.4f} acc={val_acc * 100:.1f}%"
                 )
 
-            if val_acc > best_acc:
+            # Rank by sequence accuracy, then by character error rate. Exact
+            # sequence accuracy is often 0 for the first epochs; with a plain
+            # "acc > best" check nothing was ever saved and early stopping
+            # could end training with no model on disk.
+            key = (val_acc, -val_cer)
+            if best_key is None or key > best_key:
+                best_key = key
                 best_acc = val_acc
+                best_state = {
+                    k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()
+                }
                 no_improve = 0
                 save_guruocr(
                     self.output_dir / "best_model.guruocr",
@@ -746,6 +803,11 @@ class OCRTrainer:
                     if verbose:
                         print("Early stopping.")
                     break
+
+        # Leave the trainer holding the best weights (not the last epoch's),
+        # so evaluate() and plots match the saved model.
+        if best_state is not None:
+            self.model.load_state_dict(best_state)
 
         if verbose:
             print(f"\nTraining complete! Best accuracy: {best_acc * 100:.2f}%")
@@ -797,7 +859,7 @@ class OCRTrainer:
         eval_ds = OCRDataset(samples, val_aug, blank_id=self.blank)
         loader = DataLoader(
             eval_ds, 64, shuffle=False,
-            collate_fn=ocr_collate_fn, pin_memory=True,
+            collate_fn=ocr_collate_fn, pin_memory=self.device.type == "cuda",
         )
 
         criterion = WeightedCTCLoss(blank=self.blank)
@@ -809,7 +871,7 @@ class OCRTrainer:
             for imgs, labels, lens in loader:
                 imgs = imgs.to(self.device)
                 labels = labels.to(self.device)
-                out = self.model(imgs)
+                out = self.model(imgs).float()
                 out_t = out.permute(1, 0, 2)
                 il = torch.full(
                     (out_t.size(1),), out_t.size(0), dtype=torch.long
@@ -833,8 +895,6 @@ class OCRTrainer:
     def plot_results(self, save: bool = True) -> None:
         """Plot training curves and save to output_dir."""
         try:
-            import matplotlib
-            matplotlib.use("Agg")  # non-interactive backend
             import matplotlib.pyplot as plt
         except ImportError:
             print("matplotlib required for plotting.")

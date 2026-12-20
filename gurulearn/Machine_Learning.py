@@ -15,14 +15,14 @@ from typing import Any, Literal
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
     accuracy_score, classification_report, confusion_matrix,
     f1_score, mean_absolute_error, mean_squared_error, r2_score
 )
-from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
 
@@ -36,8 +36,6 @@ from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.svm import SVC, SVR
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
-
-warnings.filterwarnings("ignore", category=UserWarning)
 
 # Optional imports
 try:
@@ -54,6 +52,47 @@ except ImportError:
 
 
 TaskType = Literal["regression", "classification", "auto"]
+
+
+def _make_one_hot_encoder() -> OneHotEncoder:
+    """Dense OneHotEncoder that works on every scikit-learn version.
+
+    ``sparse`` was renamed to ``sparse_output`` in scikit-learn 1.2 and the
+    old name was removed in 1.4.
+    """
+    try:
+        return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    except TypeError:  # scikit-learn < 1.2
+        return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+
+def _is_categorical_like(series: pd.Series) -> bool:
+    """True for text, categorical and boolean columns.
+
+    pandas 3 stores text as the ``str`` dtype instead of ``object``, so a
+    plain ``dtype == object`` check is not enough.
+    """
+    dtype = series.dtype
+    return (
+        pd.api.types.is_object_dtype(dtype)
+        or pd.api.types.is_string_dtype(dtype)
+        or isinstance(dtype, pd.CategoricalDtype)
+        or pd.api.types.is_bool_dtype(dtype)
+    )
+
+
+class _ObjectCaster(BaseEstimator, TransformerMixin):
+    """Cast columns to ``object`` with ``np.nan`` for missing values."""
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+        frame = pd.DataFrame(X).astype(object)
+        return frame.where(pd.notna(frame), np.nan)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(input_features if input_features is not None else [], dtype=object)
 
 
 @dataclass
@@ -123,6 +162,8 @@ class MLModelAnalysis:
         self.feature_names: list[str] = []
         self.target_name: str = ""
         self._label_encoder: LabelEncoder | None = None
+        self._feature_columns: list[str] = []
+        self._date_columns: list[str] = []
         self._initialize_models()
 
     def _initialize_models(self) -> None:
@@ -161,96 +202,204 @@ class MLModelAnalysis:
 
     def _detect_task_type(self, y: pd.Series) -> str:
         """Auto-detect whether task is regression or classification."""
-        if y.dtype == "object" or y.dtype.name == "category":
+        y = y.dropna()
+        if len(y) == 0:
+            raise ValueError("Target column contains no values.")
+
+        if _is_categorical_like(y) or not pd.api.types.is_numeric_dtype(y.dtype):
             return "classification"
-        
-        unique_ratio = len(y.unique()) / len(y)
-        if unique_ratio < 0.05 or len(y.unique()) <= 10:
+
+        # Floats with real fractional parts are continuous targets.
+        if pd.api.types.is_float_dtype(y.dtype) and not np.all(np.mod(y.to_numpy(), 1) == 0):
+            return "regression"
+
+        n_unique = y.nunique()
+        if n_unique <= 10 or n_unique / len(y) < 0.05:
             return "classification"
-        
+
         return "regression"
 
-    def _engineer_date_features(self, df: pd.DataFrame, target_column: str) -> pd.DataFrame:
-        """Extract features from date columns."""
-        df = df.copy()
+    @staticmethod
+    def _to_datetime(series: pd.Series) -> pd.Series:
+        """Parse a column as dates without noisy format-inference warnings."""
+        if pd.api.types.is_datetime64_any_dtype(series.dtype):
+            return series
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return pd.to_datetime(series, errors="coerce")
+
+    def _find_date_columns(self, df: pd.DataFrame, target_column: str | None) -> list[str]:
+        """Find columns that hold dates.
+
+        Only datetime and text columns are considered. Numeric columns are
+        never treated as dates: ``pd.to_datetime`` happily turns any number
+        into a timestamp, which used to wipe out every numeric feature.
+        """
         date_cols = []
-        
         for col in df.columns:
             if col == target_column:
                 continue
-            try:
-                parsed = pd.to_datetime(df[col], errors="coerce")
-                if parsed.notna().sum() > len(df) * 0.5:  # At least 50% valid dates
-                    date_cols.append(col)
-            except (TypeError, ValueError):
+            series = df[col]
+            if pd.api.types.is_datetime64_any_dtype(series.dtype):
+                date_cols.append(col)
                 continue
-        
+            if pd.api.types.is_bool_dtype(series.dtype) or not (
+                pd.api.types.is_object_dtype(series.dtype)
+                or pd.api.types.is_string_dtype(series.dtype)
+            ):
+                continue
+            non_null = series.dropna()
+            if non_null.empty:
+                continue
+            # Plain numbers stored as text are not dates either.
+            if pd.to_numeric(non_null, errors="coerce").notna().mean() > 0.5:
+                continue
+            try:
+                parsed = self._to_datetime(non_null)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if parsed.notna().mean() > 0.5:  # At least 50% valid dates
+                date_cols.append(col)
+        return date_cols
+
+    def _engineer_date_features(
+        self,
+        df: pd.DataFrame,
+        target_column: str | None,
+        date_cols: list[str] | None = None,
+    ) -> pd.DataFrame:
+        """Extract features from date columns.
+
+        Args:
+            df: Input frame.
+            target_column: Column to leave untouched.
+            date_cols: Columns to expand. Detected automatically when None.
+        """
+        df = df.copy()
+        if date_cols is None:
+            date_cols = self._find_date_columns(df, target_column)
+        date_cols = [c for c in date_cols if c in df.columns]
+
         for col in date_cols:
-            dt_col = pd.to_datetime(df[col], errors="coerce")
+            dt_col = self._to_datetime(df[col])
             df[f"{col}_year"] = dt_col.dt.year
             df[f"{col}_month"] = dt_col.dt.month
             df[f"{col}_day"] = dt_col.dt.day
-            df[f"{col}_dayofweek"] = dt_col.dt.dayofweek
+            df[f"{col}_dayofweek"] = dt_col.dt.day_of_week
             df[f"{col}_quarter"] = dt_col.dt.quarter
         
-        df.drop(columns=date_cols, inplace=True)
+        df = df.drop(columns=date_cols)
         return df
 
     def _create_preprocessor(self, X: pd.DataFrame) -> ColumnTransformer:
         """Create preprocessing pipeline for features."""
-        numeric_features = X.select_dtypes(include=np.number).columns.tolist()
-        categorical_features = X.select_dtypes(include=["object", "category"]).columns.tolist()
-        
-        numeric_transformer = Pipeline([
-            ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", StandardScaler())
-        ])
-        
-        categorical_transformer = Pipeline([
-            ("imputer", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
-        ])
-        
-        return ColumnTransformer(
-            transformers=[
-                ("num", numeric_transformer, numeric_features),
-                ("cat", categorical_transformer, categorical_features)
-            ],
-            remainder="passthrough"
-        )
+        categorical_features = [c for c in X.columns if _is_categorical_like(X[c])]
+        numeric_features = [
+            c for c in X.columns
+            if c not in categorical_features and pd.api.types.is_numeric_dtype(X[c].dtype)
+        ]
+        if not numeric_features and not categorical_features:
+            raise ValueError("No usable feature columns found (need numeric or text columns).")
+
+        transformers = []
+        if numeric_features:
+            transformers.append(("num", Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ]), numeric_features))
+        if categorical_features:
+            transformers.append(("cat", Pipeline([
+                # Cast to plain objects so the imputer accepts pandas'
+                # str / boolean / category dtypes on every version.
+                ("to_object", _ObjectCaster()),
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("onehot", _make_one_hot_encoder()),
+            ]), categorical_features))
+
+        # Columns that are neither numeric nor text (e.g. leftover datetimes)
+        # are dropped: passing them through breaks most estimators.
+        return ColumnTransformer(transformers=transformers, remainder="drop")
 
     def _get_feature_names(self, preprocessor: ColumnTransformer, X: pd.DataFrame) -> list[str]:
         """Extract feature names after preprocessing."""
-        feature_names = []
-        
+        feature_names: list[str] = []
         for name, transformer, features in preprocessor.transformers_:
-            if name == "remainder":
+            if name == "remainder" or transformer == "drop":
                 continue
-            if hasattr(transformer, "get_feature_names_out"):
-                names = transformer.get_feature_names_out(features)
-                feature_names.extend(names)
-            elif isinstance(transformer, Pipeline):
-                last_step = transformer.steps[-1][1]
-                if hasattr(last_step, "get_feature_names_out"):
-                    names = last_step.get_feature_names_out(features)
-                    feature_names.extend(names)
-                else:
-                    feature_names.extend(features)
-            else:
-                feature_names.extend(features)
-        
+            features = list(features)
+            last_step = transformer.steps[-1][1] if isinstance(transformer, Pipeline) else transformer
+            if isinstance(last_step, OneHotEncoder):
+                try:
+                    feature_names.extend(str(n) for n in last_step.get_feature_names_out(features))
+                    continue
+                except Exception:
+                    pass
+            feature_names.extend(str(f) for f in features)
         return feature_names
 
-    def _evaluate_model(self, model, X: np.ndarray, y: np.ndarray, task_type: str, cv: int = 5) -> float:
-        """Evaluate model using cross-validation."""
+    def _prepare_frame(self, csv_file: str | Path | pd.DataFrame, target_column: str):
+        """Load data, engineer date features and split into X / y."""
+        df = csv_file.copy() if isinstance(csv_file, pd.DataFrame) else pd.read_csv(csv_file)
+        if target_column not in df.columns:
+            raise ValueError(
+                f"Target column '{target_column}' not found. Available: {list(df.columns)}"
+            )
+
+        # Rows without a target cannot be used for training.
+        df = df[df[target_column].notna()].reset_index(drop=True)
+        if len(df) < 2:
+            raise ValueError("Need at least 2 rows with a non-empty target to train.")
+
+        self._date_columns = (
+            self._find_date_columns(df, target_column) if self.auto_feature_engineering else []
+        )
+        if self._date_columns:
+            df = self._engineer_date_features(df, target_column, self._date_columns)
+
+        X = df.drop(columns=[target_column])
+        y = df[target_column]
+        return X, y
+
+    @staticmethod
+    def _make_cv(y: np.ndarray, task_type: str, cv: int, random_state: int = 42):
+        """Build a CV splitter that is valid for the data (or None if impossible)."""
+        if task_type == "classification":
+            min_class = int(np.bincount(np.asarray(y)).min()) if len(y) else 0
+            n_splits = min(cv, min_class)
+            if n_splits < 2:
+                return None
+            return StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        n_splits = min(cv, len(y))
+        if n_splits < 2:
+            return None
+        return KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+
+    def _evaluate_model(
+        self, model, X: pd.DataFrame, y: np.ndarray, task_type: str, cv: int = 5
+    ) -> float:
+        """Evaluate a model with cross-validation.
+
+        The preprocessor is refit inside every fold, so no statistics from
+        the validation fold leak into training.
+        """
         scoring = "r2" if task_type == "regression" else "accuracy"
+        splitter = self._make_cv(y, task_type, cv)
+        if splitter is None:
+            return -np.inf
+        pipeline = Pipeline([
+            ("preprocessor", self._create_preprocessor(X)),
+            ("model", model),
+        ])
         try:
-            scores = cross_val_score(model, X, y, cv=cv, scoring=scoring, n_jobs=-1)
-            return float(np.mean(scores))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                scores = cross_val_score(pipeline, X, y, cv=splitter, scoring=scoring,
+                                         error_score="raise")
+            return float(np.nanmean(scores))
         except Exception:
             return -np.inf
 
-    def _auto_select_model(self, X: np.ndarray, y: np.ndarray, task_type: str) -> str:
+    def _auto_select_model(self, X: pd.DataFrame, y: np.ndarray, task_type: str) -> str:
         """Automatically select the best model."""
         models = self.regression_models if task_type == "regression" else self.classification_models
         best_score = -np.inf
@@ -272,7 +421,7 @@ class MLModelAnalysis:
 
     def train_and_evaluate(
         self,
-        csv_file: str | Path,
+        csv_file: str | Path | pd.DataFrame,
         target_column: str,
         test_size: float = 0.2,
         random_state: int = 42,
@@ -283,7 +432,7 @@ class MLModelAnalysis:
         Train and evaluate a model on the provided data.
         
         Args:
-            csv_file: Path to the CSV file
+            csv_file: Path to a CSV file, or a DataFrame
             target_column: Name of the target column
             test_size: Fraction of data for testing
             random_state: Random seed for reproducibility
@@ -293,15 +442,9 @@ class MLModelAnalysis:
         Returns:
             ModelResult with the trained pipeline and metrics
         """
-        # Load and preprocess data
-        df = pd.read_csv(csv_file)
+        X, y = self._prepare_frame(csv_file, target_column)
         self.target_name = target_column
-        
-        if self.auto_feature_engineering:
-            df = self._engineer_date_features(df, target_column)
-        
-        X = df.drop(columns=[target_column])
-        y = df[target_column]
+        self._feature_columns = list(X.columns)
         
         # Detect task type
         if self.task_type == "auto":
@@ -313,40 +456,41 @@ class MLModelAnalysis:
         # Encode target for classification
         if detected_type == "classification":
             self._label_encoder = LabelEncoder()
-            y = self._label_encoder.fit_transform(y)
+            y = self._label_encoder.fit_transform(y.astype(str) if _is_categorical_like(y) else y)
+        else:
+            self._label_encoder = None
+            y = pd.to_numeric(y, errors="raise").to_numpy(dtype=float)
         
-        # Create preprocessor
-        self.preprocessor = self._create_preprocessor(X)
-        X_processed = self.preprocessor.fit_transform(X)
-        self.feature_names = self._get_feature_names(self.preprocessor, X)
-        
-        # Split data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_processed, y, test_size=test_size, random_state=random_state
+        # Split raw data first; all preprocessing is fit on the training part only
+        stratify = None
+        if detected_type == "classification":
+            counts = np.bincount(y)
+            n_test = int(np.ceil(test_size * len(y))) if isinstance(test_size, float) else int(test_size)
+            if counts.min() >= 2 and n_test >= len(counts):
+                stratify = y
+        X_train_orig, X_test_orig, y_train_orig, y_test_orig = train_test_split(
+            X, y, test_size=test_size, random_state=random_state, stratify=stratify
         )
         
         # Select model
         models = self.regression_models if detected_type == "regression" else self.classification_models
         
         if model_name is None:
-            model_name = self._auto_select_model(X_train, y_train, detected_type)
+            model_name = self._auto_select_model(X_train_orig, y_train_orig, detected_type)
         
         if model_name not in models:
             raise ValueError(f"Unknown model: {model_name}. Available: {list(models.keys())}")
         
         selected_model = clone(models[model_name])
+        self.preprocessor = self._create_preprocessor(X_train_orig)
         
         # Create full pipeline
         self.model = Pipeline([
             ("preprocessor", self.preprocessor),
             ("model", selected_model)
         ])
-        
-        # Fit on original data (pipeline handles preprocessing)
-        X_train_orig, X_test_orig, y_train_orig, y_test_orig = train_test_split(
-            X, y, test_size=test_size, random_state=random_state
-        )
         self.model.fit(X_train_orig, y_train_orig)
+        self.feature_names = self._get_feature_names(self.preprocessor, X_train_orig)
         
         # Evaluate
         train_pred = self.model.predict(X_train_orig)
@@ -365,9 +509,15 @@ class MLModelAnalysis:
             metrics = ModelMetrics(
                 train_accuracy=accuracy_score(y_train_orig, train_pred),
                 test_accuracy=accuracy_score(y_test_orig, test_pred),
-                train_f1=f1_score(y_train_orig, train_pred, average="weighted"),
-                test_f1=f1_score(y_test_orig, test_pred, average="weighted"),
-                classification_report=classification_report(y_test_orig, test_pred)
+                train_f1=f1_score(y_train_orig, train_pred, average="weighted", zero_division=0),
+                test_f1=f1_score(y_test_orig, test_pred, average="weighted", zero_division=0),
+                classification_report=classification_report(
+                    y_test_orig,
+                    test_pred,
+                    labels=np.arange(len(self._label_encoder.classes_)),
+                    target_names=[str(c) for c in self._label_encoder.classes_],
+                    zero_division=0,
+                )
             )
         
         # Print metrics
@@ -403,7 +553,9 @@ class MLModelAnalysis:
             "feature_names": self.feature_names,
             "target_name": self.target_name,
             "task_type": task_type,
-            "label_encoder": self._label_encoder
+            "label_encoder": self._label_encoder,
+            "feature_columns": self._feature_columns,
+            "date_columns": self._date_columns,
         }
         
         joblib.dump(data, path)
@@ -425,6 +577,8 @@ class MLModelAnalysis:
         self.target_name = data["target_name"]
         self.task_type = data["task_type"]
         self._label_encoder = data.get("label_encoder")
+        self._feature_columns = data.get("feature_columns", [])
+        self._date_columns = data.get("date_columns", [])
         self.preprocessor = self.model.named_steps["preprocessor"]
         
         print(f"Model loaded from {path}")
@@ -447,6 +601,17 @@ class MLModelAnalysis:
             df = pd.DataFrame([input_data])
         else:
             df = input_data.copy()
+
+        # Apply the same date feature engineering that was used in training
+        if self._date_columns:
+            df = self._engineer_date_features(df, None, self._date_columns)
+
+        # Align columns with training; missing ones are imputed by the pipeline
+        if self._feature_columns:
+            for col in self._feature_columns:
+                if col not in df.columns:
+                    df[col] = np.nan
+            df = df[self._feature_columns]
         
         predictions = self.model.predict(df)
         
@@ -497,7 +662,7 @@ class MLModelAnalysis:
 
     def compare_models(
         self, 
-        csv_file: str | Path, 
+        csv_file: str | Path | pd.DataFrame, 
         target_column: str, 
         cv: int = 5
     ) -> pd.DataFrame:
@@ -505,20 +670,14 @@ class MLModelAnalysis:
         Compare all available models using cross-validation.
         
         Args:
-            csv_file: Path to the CSV file
+            csv_file: Path to a CSV file, or a DataFrame
             target_column: Name of the target column
             cv: Number of cross-validation folds
             
         Returns:
             DataFrame with model comparison results
         """
-        df = pd.read_csv(csv_file)
-        
-        if self.auto_feature_engineering:
-            df = self._engineer_date_features(df, target_column)
-        
-        X = df.drop(columns=[target_column])
-        y = df[target_column]
+        X, y = self._prepare_frame(csv_file, target_column)
         
         # Detect task type
         if self.task_type == "auto":
@@ -527,23 +686,23 @@ class MLModelAnalysis:
             detected_type = self.task_type
         
         if detected_type == "classification":
-            le = LabelEncoder()
-            y = le.fit_transform(y)
-        
-        preprocessor = self._create_preprocessor(X)
-        X_processed = preprocessor.fit_transform(X)
+            y = LabelEncoder().fit_transform(y.astype(str) if _is_categorical_like(y) else y)
+        else:
+            y = pd.to_numeric(y, errors="raise").to_numpy(dtype=float)
         
         models = self.regression_models if detected_type == "regression" else self.classification_models
         
         results = []
         for name, model in models.items():
-            try:
-                score = self._evaluate_model(clone(model), X_processed, y, detected_type, cv)
+            score = self._evaluate_model(clone(model), X, y, detected_type, cv)
+            if np.isfinite(score):
                 results.append({"Model": name, "Score": score})
-            except Exception as e:
-                results.append({"Model": name, "Score": None, "Error": str(e)})
+            else:
+                results.append({"Model": name, "Score": np.nan, "Error": "evaluation failed"})
         
-        comparison_df = pd.DataFrame(results).sort_values("Score", ascending=False)
+        comparison_df = pd.DataFrame(results).sort_values(
+            "Score", ascending=False, na_position="last"
+        )
         print("\nModel Comparison:")
         print(comparison_df.to_string(index=False))
         

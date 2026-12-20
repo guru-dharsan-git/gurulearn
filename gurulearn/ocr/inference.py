@@ -17,6 +17,50 @@ import numpy as np
 from .model import load_guruocr, _build_vgg_ocr, greedy_decode
 
 
+def _to_gray_uint8(image) -> np.ndarray:
+    """Load / convert any supported input to a 2-D uint8 grayscale array.
+
+    Accepts a path, a PIL image, or a numpy array that is grayscale, BGR,
+    BGRA, single-channel 3-D, float in [0, 1] or 16-bit.
+    """
+    if isinstance(image, (str, Path)):
+        # np.fromfile + imdecode also handles non-ASCII paths on Windows
+        data = np.fromfile(str(image), dtype=np.uint8) if Path(image).exists() else None
+        img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE) if data is not None and data.size else None
+        if img is None:
+            raise FileNotFoundError(f"Cannot read image: {image}")
+        return img
+
+    if not isinstance(image, np.ndarray):
+        try:  # PIL.Image.Image
+            from PIL import Image
+            if isinstance(image, Image.Image):
+                return np.asarray(image.convert("L"))
+        except ImportError:
+            pass
+        raise TypeError(f"Expected str, Path, PIL image or ndarray, got {type(image)}")
+
+    img = image
+    if img.ndim == 3:
+        if img.shape[2] == 1:
+            img = img[:, :, 0]
+        elif img.shape[2] == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+        else:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    elif img.ndim != 2:
+        raise ValueError(f"Expected a 2-D or 3-D image array, got shape {img.shape}")
+
+    if img.dtype != np.uint8:
+        img = img.astype(np.float32)
+        if img.max() <= 1.0:
+            img = img * 255.0
+        elif img.max() > 255.0:  # e.g. 16-bit
+            img = img / img.max() * 255.0
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    return img
+
+
 @dataclass
 class PredictionResult:
     """Result of a single image prediction."""
@@ -106,17 +150,7 @@ class OCRPredictor:
         """
         import torch
 
-        if isinstance(image, (str, Path)):
-            img = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
-            if img is None:
-                raise FileNotFoundError(f"Cannot read image: {image}")
-        elif isinstance(image, np.ndarray):
-            img = image
-            if img.ndim == 3:
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        else:
-            raise TypeError(f"Expected str, Path, or ndarray, got {type(image)}")
-
+        img = _to_gray_uint8(image)
         tensor = self._preprocess(img)
 
         with torch.no_grad():
@@ -174,14 +208,8 @@ class OCRPredictor:
             print("matplotlib is required for visualisation.")
             return
 
-        if isinstance(image, (str, Path)):
-            img = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
-        else:
-            img = image
-            if img.ndim == 3:
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-        result = self.predict(image)
+        img = _to_gray_uint8(image)
+        result = self.predict(img)
 
         plt.figure(figsize=(10, 3))
         plt.imshow(img, cmap="gray")

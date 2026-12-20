@@ -41,14 +41,88 @@ def load_class_names(data_yaml: Path | str) -> List[str]:
     if not data_yaml.exists():
         raise FileNotFoundError(f"data.yaml not found: {data_yaml}")
 
-    for raw in data_yaml.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if line.startswith("names:"):
-            parsed = ast.literal_eval(line.split(":", 1)[1].strip())
-            if isinstance(parsed, list):
-                return [str(x) for x in parsed]
+    text = data_yaml.read_text(encoding="utf-8")
 
+    # Prefer a real YAML parser when available (handles every layout).
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict) and "names" in doc:
+            names = _names_from_obj(doc["names"])
+            if names is not None:
+                return names
+
+    names = _parse_names_fallback(text)
+    if names is not None:
+        return names
     raise ValueError(f"Could not parse class names from: {data_yaml}")
+
+
+def _names_from_obj(obj) -> Optional[List[str]]:
+    """Convert a parsed ``names`` value (list or {index: name} dict) to a list."""
+    if isinstance(obj, (list, tuple)):
+        return [str(x) for x in obj]
+    if isinstance(obj, dict):
+        try:
+            items = sorted(obj.items(), key=lambda kv: int(kv[0]))
+        except (TypeError, ValueError):
+            return None
+        return [str(v) for _, v in items]
+    return None
+
+
+def _strip_scalar(value: str) -> str:
+    value = value.split(" #", 1)[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
+def _parse_names_fallback(text: str) -> Optional[List[str]]:
+    """Minimal parser for the ``names`` layouts YOLO tools write.
+
+    Supports ``names: ['a', 'b']``, ``names: {0: a, 1: b}`` and the block
+    forms ``names:`` followed by ``- a`` or ``0: a`` lines.
+    """
+    lines = text.splitlines()
+    for i, raw in enumerate(lines):
+        if not raw.startswith("names:"):
+            continue
+        rest = raw.split(":", 1)[1].strip()
+        if rest:
+            try:
+                return _names_from_obj(ast.literal_eval(rest))
+            except (ValueError, SyntaxError):
+                if rest.startswith("{") and rest.endswith("}"):
+                    pairs = [p.split(":", 1) for p in rest[1:-1].split(",") if ":" in p]
+                    return _names_from_obj({k.strip(): _strip_scalar(v) for k, v in pairs})
+                if rest.startswith("[") and rest.endswith("]"):
+                    return [_strip_scalar(v) for v in rest[1:-1].split(",") if v.strip()]
+                return None
+        block_list: List[str] = []
+        block_dict: Dict[str, str] = {}
+        for item in lines[i + 1:]:
+            if not item.strip() or item.strip().startswith("#"):
+                continue
+            if not item[0].isspace() and not item.startswith("-"):
+                break  # next top-level key
+            entry = item.strip()
+            if entry.startswith("- "):
+                block_list.append(_strip_scalar(entry[2:]))
+            elif ":" in entry:
+                k, v = entry.split(":", 1)
+                block_dict[k.strip()] = _strip_scalar(v)
+        if block_list:
+            return block_list
+        if block_dict:
+            return _names_from_obj(block_dict)
+    return None
 
 
 def _write_data_yaml(root: Path, names: List[str]) -> None:
@@ -379,12 +453,15 @@ def rebalance_splits(
     if not records:
         raise ValueError("No images found in dataset.")
 
+    ratios = (train_ratio, valid_ratio, test_ratio)
+    if any(r < 0 for r in ratios) or sum(ratios) <= 0:
+        raise ValueError(f"Split ratios must be non-negative and not all zero, got {ratios}")
+
     rnd = random.Random(seed)
     rnd.shuffle(records)
     total = len(records)
 
     # Compute counts
-    ratios = (train_ratio, valid_ratio, test_ratio)
     ratio_sum = sum(ratios)
     normalized = tuple(r / ratio_sum for r in ratios)
     raw = [total * r for r in normalized]
@@ -416,14 +493,14 @@ def rebalance_splits(
             shutil.move(str(rec.label), str(dst_lbl))
         staged.append(_Record(image=dst_img, label=dst_lbl))
 
-    # Clear original split dirs
+    # Remove orphan label files left behind (their images no longer exist).
+    # Other files are left alone: deleting arbitrary files is data loss.
     for split in SPLITS:
-        for sub in ("images", "labels"):
-            d = dataset_dir / split / sub
-            if d.exists():
-                for p in d.iterdir():
-                    if p.is_file():
-                        p.unlink()
+        d = dataset_dir / split / "labels"
+        if d.exists():
+            for p in d.iterdir():
+                if p.is_file() and p.suffix.lower() == ".txt":
+                    p.unlink()
 
     # Redistribute
     assignments = (

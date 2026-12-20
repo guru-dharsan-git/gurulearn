@@ -8,7 +8,7 @@ data filtering, and session management.
 from __future__ import annotations
 
 import json
-import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
@@ -31,6 +31,19 @@ class SessionState:
     selections: dict[str, str | None] = field(default_factory=dict)
     completed: bool = False
     personal_info: dict[str, str] = field(default_factory=dict)
+    prompted: bool = False
+
+
+def _normalize(value: Any) -> str | None:
+    """Normalise a cell or user input for case/whitespace-insensitive matching."""
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip().lower()
 
 
 class FlowBot:
@@ -55,14 +68,19 @@ class FlowBot:
     """
 
     def __init__(self, data: pd.DataFrame, data_dir: str | Path = "user_data"):
+        data = data.reset_index(drop=True)  # unique labels for row lookups
         self.df = data.copy()
         self.df_display = data.copy()
-        self.df_clean = data.copy()
         self.data_dir = Path(data_dir)
-        
-        # Normalize string columns for matching
-        for col in self.df_clean.select_dtypes(include="object"):
-            self.df_clean[col] = self.df_clean[col].astype(str).str.strip().str.lower()
+
+        # Normalised copy used for matching. Every column is converted (not
+        # only ``object`` ones): numeric columns must match typed input, and
+        # pandas 3 stores text as the ``str`` dtype rather than ``object``.
+        self.df_clean = pd.DataFrame(
+            {col: [_normalize(v) for v in data[col]] for col in data.columns},
+            index=data.index,
+            dtype=object,
+        )
         
         self.flow: list[dict[str, Any]] = []
         self.prompts: dict[str, str] = {}
@@ -172,27 +190,29 @@ class FlowBot:
         if current_step >= len(self.flow):
             return []
         
-        # Filter data based on previous selections
-        filtered = self.df_clean.copy()
-        for step in self.flow[:current_step]:
-            field = step["field"]
-            val = session.selections.get(field)
-            if val:
-                filtered = filtered[filtered[field] == val.lower()]
-        
+        filtered = self._filtered(session, upto_step=current_step)
         current_field = self.flow[current_step]["field"]
-        options = filtered[current_field].unique().tolist()
-        
-        # Get display values
-        display_options = []
-        for opt in options:
-            if pd.notna(opt):
-                mask = self.df_clean[current_field] == opt
-                if mask.any():
-                    display_val = self.df_display.loc[mask, current_field].iloc[0]
-                    display_options.append(str(display_val))
-        
-        return [opt for opt in display_options if opt and pd.notna(opt)]
+
+        # Unique options in data order, shown with their original spelling
+        options: list[str] = []
+        seen: set[str] = set()
+        for idx, key in filtered[current_field].items():
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            options.append(str(self.df_display.at[idx, current_field]).strip())
+        return options
+
+    def _filtered(self, session: SessionState, upto_step: int | None = None) -> pd.DataFrame:
+        """Rows of the normalised data that match the session's selections."""
+        steps = self.flow if upto_step is None else self.flow[:upto_step]
+        mask = pd.Series(True, index=self.df_clean.index)
+        for step in steps:
+            field_name = step["field"]
+            value = session.selections.get(field_name)
+            if value is not None:
+                mask &= self.df_clean[field_name] == value
+        return self.df_clean[mask]
 
     def _log_interaction(self, user_id: str, user_input: str, bot_response: str | None) -> None:
         """Log an interaction to chat history."""
@@ -239,6 +259,17 @@ class FlowBot:
         current_field = self.flow[current_step]["field"]
         required = self.flow[current_step]["required"]
 
+        text = "" if text is None else str(text)
+
+        # First contact with an empty message: just ask the first question
+        if not text.strip() and not session.prompted:
+            session.prompted = True
+            message = self.prompts[current_field]
+            suggestions = self.get_suggestions(user_id)
+            self._log_interaction(user_id, "", message)
+            return FlowResponse(message=message, suggestions=suggestions)
+        session.prompted = True
+
         # Handle empty input
         if not text.strip():
             if required:
@@ -251,12 +282,12 @@ class FlowBot:
                 session.step += 1
         else:
             # Validate input
-            cleaned_input = str(text).strip().lower()
-            available = [str(x).lower() for x in self.get_suggestions(user_id)]
+            cleaned_input = _normalize(text)
+            suggestions = self.get_suggestions(user_id)
+            available = {_normalize(x) for x in suggestions}
             
-            if cleaned_input not in available and text not in self.get_suggestions(user_id):
+            if cleaned_input not in available:
                 if required:
-                    suggestions = self.get_suggestions(user_id)
                     message = f"Invalid option. Please choose from: {', '.join(suggestions)}"
                     self._log_interaction(user_id, text, message)
                     return FlowResponse(message=message, suggestions=suggestions)
@@ -264,13 +295,8 @@ class FlowBot:
                     session.selections[current_field] = None
                     session.step += 1
             else:
-                # Valid input - store and advance
-                mask = self.df_display[current_field].astype(str).str.lower() == cleaned_input
-                if mask.any():
-                    clean_value = self.df_clean.loc[mask, current_field].iloc[0]
-                else:
-                    clean_value = cleaned_input
-                session.selections[current_field] = clean_value
+                # Valid input - store the normalised value and advance
+                session.selections[current_field] = cleaned_input
                 session.step += 1
 
         # Check if flow is complete
@@ -289,6 +315,7 @@ class FlowBot:
     def _collect_personal_info(self, user_id: str, text: str) -> FlowResponse:
         """Collect personal information from the user."""
         session = self.sessions[user_id]
+        session.prompted = True
         personal_info = session.personal_info
         fields = list(self.personal_info_fields.keys())
         
@@ -311,6 +338,7 @@ class FlowBot:
                     else:
                         # All personal info collected, start flow
                         session.step = 0
+                        session.prompted = True
                         if self.flow:
                             first_prompt = self.prompts[self.flow[0]["field"]]
                             self._log_interaction(user_id, text, first_prompt)
@@ -326,20 +354,15 @@ class FlowBot:
     def _generate_final_message(self, user_id: str) -> str:
         """Generate the final results message."""
         session = self.sessions[user_id]
-        filtered = self.df_clean.copy()
-        
-        for field, value in session.selections.items():
-            if value:
-                filtered = filtered[filtered[field] == value]
-        
-        results = self.df_display.loc[filtered.index]
+        results = self.df_display.loc[self._filtered(session).index]
+        columns = self.result_columns or list(self.df_display.columns)
         
         if len(results) == 0:
             return "No results found matching your criteria"
         
         final_message = f"Found {len(results)} matching options:\n"
         for _, row in results.iterrows():
-            result_items = [f"{col}: {row[col]}" for col in self.result_columns]
+            result_items = [f"{col}: {row[col]}" for col in columns]
             final_message += f"- {' | '.join(result_items)}\n"
         
         return final_message
@@ -347,18 +370,13 @@ class FlowBot:
     def _finalize_response(self, user_id: str) -> FlowResponse:
         """Generate final results and mark session as complete."""
         session = self.sessions[user_id]
-        filtered = self.df_clean.copy()
-        
-        for field, value in session.selections.items():
-            if value:
-                filtered = filtered[filtered[field] == value]
-        
-        results = self.df_display.loc[filtered.index]
+        results = self.df_display.loc[self._filtered(session).index]
+        columns = self.result_columns or list(self.df_display.columns)
         final_message = self._generate_final_message(user_id)
         
         response = FlowResponse(
             completed=True,
-            results=results[self.result_columns].to_dict("records"),
+            results=json.loads(results[columns].to_json(orient="records")),
             message=final_message
         )
         
@@ -377,9 +395,11 @@ class FlowBot:
         
         self.data_dir.mkdir(parents=True, exist_ok=True)
         
-        file_path = self.data_dir / f"{user_id}.json"
+        # Never let a user id escape data_dir (e.g. "../../etc/x")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", str(user_id)).strip(".") or "user"
+        file_path = self.data_dir / f"{safe_name}.json"
         with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(data_to_save, f, indent=2, ensure_ascii=False)
+            json.dump(data_to_save, f, indent=2, ensure_ascii=False, default=str)
 
     def reset_session(self, user_id: str) -> None:
         """Reset a user's session to start fresh."""

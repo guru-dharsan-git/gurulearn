@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gurulearn"
-version = "6.0.0"
+version = "6.0.1"
 description = "Comprehensive AI/ML library integrating machine learning, computer vision, audio processing, and conversational AI"
 readme = "README.md"
 license = {text = "MIT"}
@@ -23,6 +23,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -69,7 +70,7 @@ agent = [
     "langchain>=0.3",
     "langchain-ollama>=0.3",
     "langchain-community>=0.3",
-    "faiss-cpu>=1.8",
+    "faiss-cpu>=1.9",  # 1.8 wheels break with numpy 2
 ]
 
 # OCR module (character-level OCR with CTC decoding)
@@ -79,6 +80,7 @@ ocr = [
     "opencv-python-headless>=4.8",
     "albumentations>=1.3",
     "tqdm>=4.60",
+    "pyyaml>=6.0",
 ]
 
 # Extra ML models
@@ -119,7 +121,7 @@ Issues = "https://github.com/guru-dharsan-git/gurulearn/issues"
 [tool.setuptools.packages.find]
 where = ["."]   
 include = ["gurulearn*"]
-exclude = ["gurulearn.__pycache__*"]
+exclude = ["tests*"]
 
 [tool.setuptools.package-data]
 gurulearn = ["py.typed", "*.json"]
