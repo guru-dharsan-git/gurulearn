@@ -575,6 +575,7 @@ class OCRTrainer:
         oversample_factor: int = 4,
         weight_boost: float = 1.3,
         verbose: bool = True,
+        device: Optional[str] = None,
     ) -> TrainHistory:
         """
         Train the OCR model.
@@ -588,6 +589,8 @@ class OCRTrainer:
             oversample_factor: Oversample factor for focus-token samples.
             weight_boost: CTC loss boost for focus-token samples.
             verbose: Print progress.
+            device: ``"cuda"``, ``"rocm"``/``"amd"``, ``"cpu"`` ... Picks the
+                NVIDIA or AMD GPU when available if *None*.
 
         Returns:
             :class:`TrainHistory` with per-epoch metrics.
@@ -605,8 +608,12 @@ class OCRTrainer:
         np.random.seed(self.seed)
         torch.manual_seed(self.seed)
 
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        use_cuda = self.device.type == "cuda"
+        from ..device import get_device, device_label, is_gpu
+        self.device = get_device(device)
+        if device is None and self.device.type == "mps":
+            # CTC loss is not reliably implemented on Apple MPS: stay on CPU unless asked.
+            self.device = torch.device("cpu")
+        use_cuda = is_gpu(self.device)  # NVIDIA CUDA or AMD ROCm
         if use_cuda:
             torch.cuda.manual_seed_all(self.seed)
 
@@ -621,7 +628,7 @@ class OCRTrainer:
             scaler = GradScaler(enabled=use_cuda)
 
         if verbose:
-            print(f"Device: {self.device}")
+            print(f"Device: {device_label(self.device)}")
             print(f"Classes ({self.num_tokens}): {self.class_names}")
 
         # Load data
@@ -838,9 +845,8 @@ class OCRTrainer:
                     meta["num_layers"],
                 )
                 self.model.load_state_dict(state_dict)
-                self.device = torch.device(
-                    "cuda" if torch.cuda.is_available() else "cpu"
-                )
+                from ..device import get_device
+                self.device = get_device(None)
                 self.model.to(self.device)
             else:
                 raise RuntimeError(
@@ -859,7 +865,7 @@ class OCRTrainer:
         eval_ds = OCRDataset(samples, val_aug, blank_id=self.blank)
         loader = DataLoader(
             eval_ds, 64, shuffle=False,
-            collate_fn=ocr_collate_fn, pin_memory=self.device.type == "cuda",
+            collate_fn=ocr_collate_fn, pin_memory=self.device.type == "cuda"  # CUDA and ROCm,
         )
 
         criterion = WeightedCTCLoss(blank=self.blank)

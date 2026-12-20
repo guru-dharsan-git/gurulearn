@@ -14,6 +14,7 @@ Healthcare, finance, education, retail, agriculture, manufacturing, research: if
 ```python
 import gurulearn as gl
 
+gl.check("patients.xlsx", target="readmitted")         # 🩺 find data problems first (leaks, IDs, typos ...)
 model = gl.auto("patients.xlsx", target="readmitted")  # picks and trains the right model
 model.evaluate()                                        # accuracy, recall, F1 ... or MAE, R²
 model.explain()                                         # which columns drive the predictions
@@ -40,6 +41,21 @@ pip install gurulearn[data]        # + Excel, Parquet and SQL databases
 pip install gurulearn[full]        # Everything
 ```
 
+**GPUs:** NVIDIA (CUDA), **AMD (ROCm)**, Apple Silicon (MPS) and Intel (XPU) are picked up automatically. For an AMD card install the ROCm build of PyTorch first, then gurulearn:
+
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.4
+pip install gurulearn[vision]
+```
+
+```python
+gl.gpu_info()                                  # shows backend (rocm / cuda / mps / cpu) and your GPUs
+clf = gl.ImageClassifier()                     # device="auto": uses the AMD GPU when present
+clf = gl.ImageClassifier(device="rocm")        # or "amd", "gpu", "cuda:1", "cpu"
+```
+
+Set `GURULEARN_DEVICE=cpu` (or `rocm`, `cuda:1` ...) to override the choice everywhere. The audio model uses TensorFlow: install `tensorflow-rocm` for AMD GPUs. Consumer Radeon cards that ROCm doesn't list officially often work with `HSA_OVERRIDE_GFX_VERSION=11.0.0` (RDNA3) or `10.3.0` (RDNA2).
+
 ---
 
 ## 🧭 Pick a tool by what you have
@@ -55,6 +71,7 @@ pip install gurulearn[full]        # Everything
 | PDFs, Word files, web pages | Ask questions about them | `QAAgent` |
 | Noisy scans or photos | Clean them up | `ImageEnhancer` |
 | Not sure | Let gurulearn decide | `gl.auto(data, target=...)` |
+| Any table, before training | Find leaks, ID columns, typos and other data problems | `gl.check(data, target=...)` |
 
 Every model has the same methods: **`fit` · `predict` · `evaluate` · `save` · `load`**, plus `explain`, `report`, `serve` and `export_app` where they make sense. The older method names (`train_and_evaluate`, `train`, `audiotrain`, `load_model`) still work.
 
@@ -80,6 +97,36 @@ from gurulearn import datasets
 datasets.list_datasets()                 # 16 ready-made datasets across fields
 df = datasets.load("loan_default")
 ```
+
+---
+
+## 🩺 Data Doctor: check your data before you train
+
+Most models that fail in real use were broken by their data, not the algorithm: a column that secretly contains the answer (target leakage), an ID column the model memorises, duplicated rows that leak into the test split, numbers stored as text, `?` or `-999` used for "unknown". `gl.check` finds all of these in one call, explains each in plain words, scores your data and fixes the safe ones.
+
+```python
+checkup = gl.check("patients.csv", target="readmitted")
+print(checkup)
+# Data checkup: 1,020 rows x 11 columns, target 'readmitted' (classification)
+# Health score: 15/100 (grade F)  2 critical  7 warning  3 info
+# ✖ CRITICAL Column(s) predict 'readmitted' almost perfectly on their own ... [discharge_code]
+# ! WARNING  'patient_id' looks like an ID (a different value on every row).
+# ! WARNING  Numbers are stored as text (commas, currency signs ...) [income]
+# ...
+clean = checkup.fix()                    # drops leaks/IDs/duplicates, converts text numbers & dates, merges 'Yes'/'yes '
+checkup.report("data_checkup.html")      # shareable HTML report
+model = gl.auto(clean, target="readmitted")
+
+gl.check(train_df, target="y", test=new_df)   # + distribution shift, unseen categories, train/test overlap
+```
+
+| Check | What it catches |
+|---|---|
+| Target leakage | columns that predict the target almost perfectly on their own, exact copies and relabels of the target |
+| Train/test problems | rows in both sets, missing columns, distribution shift (KS test), unseen categories |
+| Columns | IDs, constant and empty columns, near-copies, numbers and dates stored as text, `?`/`NA`/`-` placeholders, `-999`/`9999` codes, `Yes` vs `yes `, free text, huge categoricals |
+| Rows | duplicates, identical rows with different labels, too few rows, more columns than rows |
+| Target | missing labels, one-example classes, imbalance, skewed numbers |
 
 ---
 

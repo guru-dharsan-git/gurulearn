@@ -362,6 +362,12 @@ class AudioRecognition(GuruModel):
         ]
 
         # Train (shuffle first: validation_split takes the *last* 20% of rows)
+        from .device import _tensorflow_info
+        tf_info = _tensorflow_info()
+        if tf_info.get("gpus"):
+            print(f"Device: TensorFlow GPU ({tf_info['backend']}: {', '.join(tf_info['gpus'])})")
+        else:
+            print("Device: CPU (for an AMD GPU install tensorflow-rocm, for NVIDIA tensorflow[and-cuda])")
         print("\nStarting training...")
         order = np.random.permutation(len(X_train))
         X_train, y_train = X_train[order], y_train[order]

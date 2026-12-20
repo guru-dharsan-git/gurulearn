@@ -5,6 +5,7 @@
 ```python
 import gurulearn as gl
 
+gl.check("patients.xlsx", target="readmitted")         # find leaks, ID columns, typos before training
 model = gl.auto("patients.xlsx", target="readmitted")
 model.evaluate()
 model.explain()

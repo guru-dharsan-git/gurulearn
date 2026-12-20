@@ -26,12 +26,17 @@ Models (all share fit / predict / evaluate / save / load):
     - FlowBot: Conversational flow management for chatbots
     - ocr: Character-level OCR with CTC decoding (training & inference)
 
+Data Doctor:
+    - check(data, target=...): find leakage, ID columns, typos, drift ... and .fix() them
+
+Hardware: gpu_info(), get_device() - NVIDIA CUDA, AMD ROCm, Apple MPS, Intel XPU or CPU
+
 Helpers: read, load_documents, load, auto, datasets, make_report, export_app, serve
 """
 
 from __future__ import annotations
 
-__version__ = "6.1.0"  # keep in sync with pyproject.toml
+__version__ = "6.2.0"  # keep in sync with pyproject.toml
 __author__ = "Guru Dharsan T"
 __email__ = "gurudharsan123@gmail.com"
 
@@ -69,6 +74,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "make_report": (".report", "make_report"),
     "export_app": (".deploy", "export_app"),
     "serve": (".deploy", "serve"),
+    "gpu_info": (".device", "gpu_info"),
+    "get_device": (".device", "get_device"),
+    "check": (".doctor", "check"),
+    "DataDoctor": (".doctor", "DataDoctor"),
 }
 
 # Submodule lazy imports
@@ -95,6 +104,10 @@ __all__ = [
     "make_report",
     "export_app",
     "serve",
+    "gpu_info",
+    "get_device",
+    "check",
+    "DataDoctor",
     "datasets",
     "ocr",
     "check_dependencies",

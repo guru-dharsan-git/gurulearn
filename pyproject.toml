@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gurulearn"
-version = "6.1.0"
+version = "6.2.0"
 description = "Machine learning for every field in a few lines: AutoML for tables, text classification, forecasting, anomaly detection, images, audio and chat-with-your-documents, with explanations, reports and one-command web apps"
 readme = "README.md"
 license = {text = "MIT"}
@@ -17,7 +17,7 @@ keywords = [
     "audio-processing", "nlp", "ai", "image-classification",
     "medical-imaging", "chatbot", "rag", "ocr", "ctc", "automl", "forecasting",
     "time-series", "anomaly-detection", "fraud-detection", "text-classification",
-    "explainable-ai", "shap", "gradio", "no-code", "healthcare", "finance", "education"
+    "explainable-ai", "data-quality", "data-validation", "data-leakage", "rocm", "amd", "gpu", "shap", "gradio", "no-code", "healthcare", "finance", "education"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
