@@ -7,7 +7,7 @@
 
 # Gurulearn
 
-> **Machine learning for every field, in a few lines.** Tables, text, time series, images, audio and documents, with one simple API, explanations, reports and a web app for every model.
+> **Machine learning for every field, in a few lines.** Tables, text, time series, images, audio and documents, with one simple API, explanations, reports and a web app for every model. **New in 6.3:** pull any field out of invoices, receipts, bank statements and scans with `gl.extract`, fully offline.
 
 Healthcare, finance, education, retail, agriculture, manufacturing, research: if you have a spreadsheet, a folder of images or a pile of PDFs, gurulearn gets you from data to a working, explainable model you can share.
 
@@ -32,6 +32,7 @@ pip install gurulearn              # Tables, text, forecasting, anomaly detectio
 pip install gurulearn[vision]      # + image classification (PyTorch)
 pip install gurulearn[audio]       # + audio classification (TensorFlow)
 pip install gurulearn[agent]       # + chat with your documents (LangChain)
+pip install gurulearn[extract]     # + document extraction: invoices, receipts, scans -> Excel/JSON
 pip install gurulearn[docs]        # + read PDF and Word files
 pip install gurulearn[medical]     # + image enhancement (OpenCV)
 pip install gurulearn[ocr]         # + CTC-based character OCR
@@ -69,6 +70,7 @@ Set `GURULEARN_DEVICE=cpu` (or `rocm`, `cuda:1` ...) to override the choice ever
 | Folders of images | Classify images | `ImageClassifier` |
 | Folders of audio clips | Classify sounds | `AudioRecognition` |
 | PDFs, Word files, web pages | Ask questions about them | `QAAgent` |
+| Invoices, receipts, bank statements, resumes, forms (PDF, scan or photo) | Pull fields into Excel / JSON | `gl.extract` |
 | Noisy scans or photos | Clean them up | `ImageEnhancer` |
 | Not sure | Let gurulearn decide | `gl.auto(data, target=...)` |
 | Any table, before training | Find leaks, ID columns, typos and other data problems | `gl.check(data, target=...)` |
@@ -97,6 +99,39 @@ from gurulearn import datasets
 datasets.list_datasets()                 # 16 ready-made datasets across fields
 df = datasets.load("loan_default")
 ```
+
+---
+
+## 📄 Document intelligence: any field from any document
+
+Copying numbers out of invoices, receipts, bank statements, resumes and claim forms by hand is still a full-time job in most offices. `gl.extract` does it locally: digital PDFs, scanned PDFs, phone photos, Word or text files.
+
+```python
+inv = gl.extract("invoices/", fields=["vendor", "invoice_date", "total", "GSTIN"])
+inv.to_excel("invoices.xlsx")         # one row per invoice, unsure cells highlighted, a 'review' sheet
+
+r = gl.extract("bill.jpg", template="gst_invoice")
+print(r)
+# bill.jpg  (gst_invoice, OCR, qwen3:4b-instruct-2507-q4_K_M)
+#   vendor          Sharma Traders Pvt Ltd     99%  rules+llm
+#   vendor_gstin    33ABCPS1234K1Z5           99%  rules+llm
+#   invoice_date    2026-03-05                 99%  rules+llm
+#   total           5369.0                     97%  rules+llm
+#   [line_items: 2 rows]
+#   check ✓ subtotal + tax = total: 4,550.00 + 819.00 vs 5,369.00
+r.line_items                           # the item table as a DataFrame
+
+gl.extract("cv.pdf", fields={"notice_period": "How soon the candidate can join"})
+gl.DocumentAgent().ask("lease.pdf", "What is the security deposit?")
+```
+
+* **Accurate on scans:** a small CPU OCR model (RapidOCR, PP-OCR) with deskewing, layout-aware label matching that tolerates OCR slips, GSTIN checksum repair, and a second, stronger pass on weak fields.
+* **Never makes up values:** every value must be printed in the document, totals must add up (subtotal + tax = total, CGST + SGST = tax, line items, running bank balances), and each field gets a confidence score and a review flag.
+* **Any field:** about 80 business fields know their usual labels. Anything else is read by a local LLM, by default [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) (Apache 2.0, runs on an 8 GB laptop CPU) through [Ollama](https://ollama.com): `ollama pull qwen3:4b-instruct-2507-q4_K_M`. Without Ollama, the rules alone still work.
+* **Templates:** `invoice`, `gst_invoice`, `receipt`, `bank_statement` (with transactions), `resume`, `purchase_order`, `id_card`, `medical_bill`, or auto-detected.
+* **Command line:** `gurulearn extract invoices/ -o invoices.xlsx`. To try it on sample documents, run `gurulearn samples demo/` first.
+
+On 20 sample scans (tilted, blurred, JPEG-compressed), 99% of fields are exactly right with no LLM at all. See [docs/extract.md](docs/extract.md).
 
 ---
 

@@ -23,6 +23,7 @@ nav:
       - Chat with documents: models/qa.md
       - Image enhancement: models/enhance.md
   - Data: data.md
+  - Document extraction: extract.md
   - Data Doctor: data-checkup.md
   - GPUs (CUDA, ROCm, MPS): gpu.md
   - Explain, report and share: share.md

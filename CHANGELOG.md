@@ -1,5 +1,28 @@
 # Changelog
 
+## 6.3.0 — Document intelligence
+
+Nothing is removed or renamed: code written for 6.0–6.2 keeps working.
+
+### `gl.extract` and `gl.DocumentAgent`
+- Pull any field out of invoices, GST invoices, receipts, bank statements, resumes, purchase orders, ID cards, medical bills and forms. Works on digital PDFs (text layer), scanned PDFs, photos, Word, HTML and text; a single file, a folder, a glob, a list, a PIL image or raw text.
+- Runs locally. OCR uses RapidOCR (PP-OCR ONNX models, CPU), with Tesseract as a fallback. Pages are deskewed using the angle of the text boxes, and line spacing comes from the recogniser's line text, so words aren't split apart.
+- Layout rules find values beside a label, in the next column or on the line below. Label matching is fuzzy and tolerant of OCR errors (`Inv0ice N0`), a longer label for another field wins (`Sub Total` is not `Total`), title lines are ignored (`TAX INVOICE` is not a tax amount), and vendor and customer blocks are told apart.
+- Field types with OCR repair: amounts (Indian `1,23,456.50`, European `1.234,56`, `Rs.`, `₹`, `/-`, `(neg)`), dates (day-first by default, `dayfirst=False` for US), GSTIN (checksum verified and used to repair OCR slips), PAN, IFSC, e-mail, phone, URL, IDs, percent, lists and sections.
+- An optional local LLM handles free-form fields: Ollama with `qwen3:4b-instruct-2507-q4_K_M` by default (Apache 2.0, about 2.5 GB, CPU), the best installed model when `model="auto"`, LM Studio, llama.cpp, any OpenAI-compatible server, or any `prompt -> str` function. Output is constrained by a JSON schema.
+- Checks: every LLM value must be printed in the document. Also checked: subtotal + tax = total, CGST + SGST + IGST = tax, line items add up, opening + credits - debits = closing, running bank balances, and date order. Agreement between rules and LLM raises confidence, and failed checks lower it.
+- Self-correction: weak fields are OCR'd again with stronger clean-up, then asked again with feedback.
+- Tables: invoice line items (with a quantity × rate check) and bank transactions across pages.
+- Results: `result["total"]`, `.fields` (value, confidence, source, page, printed text, notes), `.needs_review`, `.checks`, `.line_items`, `.transactions`, `.to_json()`, `.to_dataframe()`. `.to_excel()` highlights unsure cells, adds comments with the confidence, and includes a review sheet.
+- `DocumentAgent.ask(doc, question)` answers with the supporting line and whether that line is in the document. `DocumentAgent.classify(doc)` detects the document type.
+- A document that fits no template gives every printed `Label: value` pair in `result.extra`.
+- One unreadable file in a batch is reported in `.errors` and does not stop the batch.
+- `gurulearn.docai.make_samples()` and `gurulearn samples` write realistic test documents (clean or as noisy scans) with the correct answers.
+
+### Other
+- A new `gurulearn` command: `gurulearn extract <files> [-f fields] [-t template] [-o out.xlsx|.csv|.json]` and `gurulearn samples <folder>`.
+- A new `extract` extra: `pip install "gurulearn[extract]"` (rapidocr, onnxruntime, pdfplumber, pypdfium2, openpyxl, python-docx).
+
 ## 6.2.0 — AMD GPUs and the Data Doctor
 
 Nothing is removed or renamed: code written for 6.0 and 6.1 keeps working.
