@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/version-6.0.1-blue.svg" alt="Version">
+  <img src="https://img.shields.io/pypi/v/gurulearn.svg" alt="PyPI">
   <img src="https://img.shields.io/badge/python-3.9+-green.svg" alt="Python">
   <img src="https://img.shields.io/badge/license-MIT-orange.svg" alt="License">
   <img src="https://img.shields.io/badge/typed-yes-brightgreen.svg" alt="Typed">
@@ -7,22 +7,180 @@
 
 # Gurulearn
 
-> **A unified AI/ML toolkit for deep learning, computer vision, audio processing, and conversational AI.**
+> **Machine learning for every field, in a few lines.** Tables, text, time series, images, audio and documents, with one simple API, explanations, reports and a web app for every model.
 
-Built with lazy loading for minimal import overhead (~0.001s). Production-ready with type hints.
+Healthcare, finance, education, retail, agriculture, manufacturing, research: if you have a spreadsheet, a folder of images or a pile of PDFs, gurulearn gets you from data to a working, explainable model you can share.
+
+```python
+import gurulearn as gl
+
+model = gl.auto("patients.xlsx", target="readmitted")  # picks and trains the right model
+model.evaluate()                                        # accuracy, recall, F1 ... or MAE, R²
+model.explain()                                         # which columns drive the predictions
+model.report("report.html")                             # a shareable HTML report
+model.serve()                                           # a web app in your browser
+model.save("model.joblib");  model = gl.load("model.joblib")
+```
 
 ---
 
 ## 📦 Installation
 
 ```bash
-pip install gurulearn              # Core only
-pip install gurulearn[vision]      # + PyTorch image classification
-pip install gurulearn[audio]       # + TensorFlow audio recognition  
-pip install gurulearn[agent]       # + LangChain RAG agent
+pip install gurulearn              # Tables, text, forecasting, anomaly detection
+pip install gurulearn[vision]      # + image classification (PyTorch)
+pip install gurulearn[audio]       # + audio classification (TensorFlow)
+pip install gurulearn[agent]       # + chat with your documents (LangChain)
+pip install gurulearn[docs]        # + read PDF and Word files
+pip install gurulearn[medical]     # + image enhancement (OpenCV)
 pip install gurulearn[ocr]         # + CTC-based character OCR
-pip install gurulearn[full]        # All features
+pip install gurulearn[app]         # + one-command web apps (Gradio / FastAPI)
+pip install gurulearn[explain]     # + SHAP explanations
+pip install gurulearn[data]        # + Excel, Parquet and SQL databases
+pip install gurulearn[full]        # Everything
 ```
+
+---
+
+## 🧭 Pick a tool by what you have
+
+| You have | You want | Use |
+|---|---|---|
+| A table (CSV, Excel, SQL ...) | Predict a column (yes/no, category, number) | `MLModelAnalysis` |
+| A text column | Sort text into labels (sentiment, tickets, notes) | `TextClassifier` |
+| Numbers over time | Forecast the next days / weeks / months | `Forecaster` |
+| A table, no labels | Find unusual rows (fraud, faults, errors) | `AnomalyDetector` |
+| Folders of images | Classify images | `ImageClassifier` |
+| Folders of audio clips | Classify sounds | `AudioRecognition` |
+| PDFs, Word files, web pages | Ask questions about them | `QAAgent` |
+| Noisy scans or photos | Clean them up | `ImageEnhancer` |
+| Not sure | Let gurulearn decide | `gl.auto(data, target=...)` |
+
+Every model has the same methods: **`fit` · `predict` · `evaluate` · `save` · `load`**, plus `explain`, `report`, `serve` and `export_app` where they make sense. The older method names (`train_and_evaluate`, `train`, `audiotrain`, `load_model`) still work.
+
+## 🌍 Examples by field
+
+Runnable, offline examples with built-in sample data are in [`examples/`](examples) and Colab notebooks in [`notebooks/`](notebooks):
+
+| Field | Examples |
+|---|---|
+| 🏥 Healthcare | heart disease risk (tuned for recall), triage-note routing, ward admissions forecast, breast-cancer (real data) |
+| 💰 Finance | loan default on imbalanced data, card fraud detection without labels |
+| 🎓 Education | student performance and what drives it |
+| 🛒 Retail & business | demand forecasting per store, review sentiment, customer churn |
+| 💬 Customer service | automatic ticket routing |
+| 🌾 Agriculture | crop yield prediction |
+| 🏭 Manufacturing | predictive maintenance from sensor readings |
+| ⚡ Energy | hourly load forecasting |
+| 🔬 Research | model comparison with cross-validation |
+| 📄 Any | chat with your PDFs, image classification, image clean-up |
+
+```python
+from gurulearn import datasets
+datasets.list_datasets()                 # 16 ready-made datasets across fields
+df = datasets.load("loan_default")
+```
+
+---
+
+## 📥 Load data from anywhere
+
+```python
+df = gl.read("sales.xlsx", sheet_name="2024")
+df = gl.read("records.parquet")                       # also CSV, TSV, JSON, JSONL, Feather, SPSS, Stata, SAS ...
+df = gl.read("sqlite:///clinic.db", query="SELECT * FROM visits")
+df = gl.read("postgresql://user:pw@host/db", table="orders")   # needs SQLAlchemy
+docs = gl.load_documents("policies/")                 # PDFs, Word, text, HTML -> text chunks
+```
+
+Every `fit` accepts a DataFrame or anything `gl.read` understands.
+
+---
+
+## 📊 MLModelAnalysis — AutoML for tables
+
+```python
+from gurulearn import MLModelAnalysis
+
+model = MLModelAnalysis(
+    metric="recall",              # what "best" means: accuracy, f1, recall, precision, roc_auc,
+                                  # r2, mae, rmse, mape, any sklearn scorer, or your own function
+    class_weight="balanced",      # don't ignore rare classes (fraud, disease, churn)
+    models=["random_forest", "gradient_boosting"],  # limit the search, or pass your own estimator
+)
+model.fit("patients.csv", target="outcome", drop_columns=["patient_id"])
+
+model.evaluate()                  # on the held-out split, or model.evaluate(new_df)
+model.predict({"age": 64, "bp": 150, "notes": "chest pain on exertion"})
+model.predict_proba(new_df)
+model.explain()                   # permutation importance, or SHAP when installed
+model.explain_prediction(row)     # why this one prediction (SHAP)
+```
+
+* Free-text columns (doctor notes, descriptions, comments) are detected and turned into TF-IDF features automatically.
+* Date columns become year / month / weekday features.
+* Bring any scikit-learn compatible model: `MLModelAnalysis(models={"xgb": XGBClassifier(), "cat": CatBoostClassifier()})` or `model.add_model("my_model", estimator)`.
+* Use your own preprocessing: `MLModelAnalysis(preprocessor=my_column_transformer)`.
+
+---
+
+## 📝 TextClassifier
+
+```python
+from gurulearn import TextClassifier
+
+clf = TextClassifier().fit(df, target="category", text="message")   # or .fit(texts, labels=labels)
+clf.predict(["I was charged twice", "the app keeps crashing"])
+clf.predict_proba(["where is my order?"])
+clf.top_words()                       # the words that signal each label
+```
+
+Fast TF-IDF models by default (no extra installs, handles typos and any language). For semantic embeddings: `TextClassifier(embeddings="sentence-transformers/all-MiniLM-L6-v2")` (`pip install sentence-transformers`).
+
+---
+
+## 📈 Forecaster
+
+```python
+from gurulearn import Forecaster
+
+fc = Forecaster(horizon=14).fit(sales, target="units_sold", date="date", id_column="store")
+fc.predict()          # next 14 days per store, with 80% and 95% ranges
+fc.evaluate()         # back-test error on the most recent data (MAE, RMSE, MAPE)
+fc.plot(series="chennai")
+```
+
+Detects the frequency (hourly, daily, weekly, monthly ...) and seasonality, compares ridge, random forest, gradient boosting and seasonal-naive models on a back-test, and keeps the best. No extra dependencies.
+
+---
+
+## 🚨 AnomalyDetector
+
+```python
+from gurulearn import AnomalyDetector
+
+det = AnomalyDetector(contamination=0.01).fit(transactions)   # no labels needed
+det.predict(new_rows)                 # adds anomaly_score and is_anomaly
+det.top_anomalies(transactions, n=20)
+det.explain(transactions)             # which columns make each row unusual
+det.evaluate(labelled, target="is_fraud")   # precision / recall if you have labels
+```
+
+Methods: `"isolation_forest"` (default), `"lof"`, `"one_class_svm"`, or any scikit-learn outlier detector.
+
+---
+
+## 🚀 Share your model
+
+```python
+model.report("report.html")           # self-contained HTML: metrics, model comparison, drivers
+model.serve()                         # Gradio web UI (pip install gurulearn[app])
+model.serve("fastapi", port=8000)     # JSON API: POST /predict
+model.export_app("my_app/")           # app.py + model + requirements.txt + Dockerfile
+gl.serve(agent)                       # chat UI for a QAAgent
+```
+
+The exported folder runs on Hugging Face Spaces, Render, Railway, a VM, or anywhere Docker runs.
 
 ---
 
@@ -61,6 +219,19 @@ model, history = clf.train(
     use_amp=True,              # Mixed precision (GPU)
     save_path="model.pth"
 )
+```
+
+### Any backbone, your own network, imbalanced data
+
+```python
+clf = ImageClassifier().fit("data/train", model_name="resnet18")      # any torchvision model
+clf = ImageClassifier().fit("data/train", model_name="timm:convnext_nano")  # timm / Hugging Face Hub
+clf = ImageClassifier().fit(df, target="label", image_column="path",
+                            class_weight="balanced", patience=3, image_size=256)
+clf.train(train_dir="data/train", model=my_nn_module)                 # your own nn.Module
+clf.evaluate("data/test")                                             # accuracy, F1, per-class report
+clf = ImageClassifier.load("model.pth")                               # ready to predict
+clf.predict(["a.jpg", "b.jpg"])                                       # paths, PIL images or arrays
 ```
 
 ### Available Models
@@ -146,9 +317,9 @@ results = audio.predict_batch(
 
 ---
 
-## 📊 MLModelAnalysis
+## 📊 MLModelAnalysis (classic API)
 
-AutoML for regression and classification with 10+ algorithms.
+The original method names keep working.
 
 ### Data Loading
 
@@ -261,7 +432,25 @@ history_df = bot.export_history("user123", format="dataframe")
 
 ## 🤖 QAAgent
 
-RAG-based question answering with LangChain + Ollama.
+Ask questions about your documents and tables (retrieval-augmented generation). Runs fully locally with Ollama by default; switch to any hosted model with one argument.
+
+### Chat with PDFs, Word files and folders
+
+```python
+from gurulearn import QAAgent
+
+agent = QAAgent.from_files("policies/")          # PDF, .docx, .txt, .md, .html, .csv, .xlsx
+agent.ask("How many sick days do employees get?")
+
+# Any LLM / embeddings provider:  "provider:model"
+agent = QAAgent.from_files(
+    "contracts/",
+    llm="openai:gpt-4o-mini",                    # or "anthropic:...", "google:gemini-2.0-flash",
+                                                 # "groq:...", "ollama:qwen2.5", a LangChain model
+    embeddings="hf:sentence-transformers/all-MiniLM-L6-v2",  # free, runs locally
+)
+agent.add_files("new_contract.pdf")
+```
 
 ### Data Loading
 
@@ -308,6 +497,19 @@ agent.interactive_mode()
 
 # Add more documents
 agent.add_documents(new_df, "content", ["category"])
+```
+
+---
+
+## ✨ ImageEnhancer
+
+```python
+from gurulearn import ImageEnhancer
+
+ImageEnhancer.presets()   # ct, xray, mri, ultrasound, microscopy, document, photo, low_light, satellite
+clean = ImageEnhancer("xray").enhance("chest.png")          # numpy array
+ImageEnhancer("document").process_batch("scans/", "clean/", compare=True)
+custom = ImageEnhancer(steps=["grayscale", ("nlm", {"strength": 5}), ("clahe", {"clip_limit": 3})])
 ```
 
 ---

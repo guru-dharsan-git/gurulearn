@@ -1,0 +1,27 @@
+site_name: gurulearn
+site_description: Machine learning for every field, in a few lines.
+repo_url: https://github.com/guru-dharsan-git/gurulearn
+theme:
+  name: material
+  features: [navigation.sections, content.code.copy]
+  palette:
+    - scheme: default
+      toggle: {icon: material/brightness-7, name: Dark mode}
+    - scheme: slate
+      toggle: {icon: material/brightness-4, name: Light mode}
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Recipes by field: by-field.md
+  - Models:
+      - Tables (AutoML): models/tabular.md
+      - Text: models/text.md
+      - Forecasting: models/forecast.md
+      - Anomaly detection: models/anomaly.md
+      - Images: models/images.md
+      - Audio: models/audio.md
+      - Chat with documents: models/qa.md
+      - Image enhancement: models/enhance.md
+  - Data: data.md
+  - Explain, report and share: share.md
+markdown_extensions: [admonition, pymdownx.highlight, pymdownx.superfences, tables, toc]

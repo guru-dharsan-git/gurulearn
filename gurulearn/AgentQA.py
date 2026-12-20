@@ -12,7 +12,6 @@ from typing import Any, TypedDict
 
 import pandas as pd
 
-from langchain_ollama import OllamaLLM, OllamaEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.prompts import PromptTemplate
@@ -30,6 +29,123 @@ def _is_missing(value: Any) -> bool:
         return False
 
 
+def _split_provider(spec: str, default: str = "ollama") -> tuple[str, str]:
+    if ":" in spec:
+        provider, name = spec.split(":", 1)
+        provider = provider.lower().strip()
+        if provider in _LLM_PROVIDERS or provider in _EMBEDDING_PROVIDERS:
+            return provider, name
+    return default, spec
+
+
+_LLM_PROVIDERS = {"ollama", "openai", "anthropic", "google", "gemini", "groq", "mistral",
+                  "mistralai", "hf", "huggingface", "azure", "bedrock", "cohere", "together"}
+_EMBEDDING_PROVIDERS = {"ollama", "openai", "hf", "huggingface", "sentence-transformers",
+                        "google", "gemini", "cohere", "mistral", "mistralai", "fake"}
+
+
+def _need(package: str, provider: str) -> ImportError:
+    return ImportError(f"The '{provider}' provider needs: pip install {package}")
+
+
+def make_llm(llm: Any, temperature: float | None = None) -> Any:
+    """Build a LangChain model from ``"provider:model"`` (default provider: Ollama).
+
+    Examples: ``"llama3.2"``, ``"ollama:qwen2.5"``, ``"openai:gpt-4o-mini"``,
+    ``"anthropic:claude-sonnet-4-5"``, ``"google:gemini-2.0-flash"``,
+    ``"groq:llama-3.1-8b-instant"``, ``"hf:HuggingFaceH4/zephyr-7b-beta"``.
+    Any LangChain LLM / chat model object is returned unchanged.
+    """
+    if not isinstance(llm, str):
+        return llm
+    provider, name = _split_provider(llm)
+    kwargs: dict[str, Any] = {} if temperature is None else {"temperature": temperature}
+    if provider == "ollama":
+        try:
+            from langchain_ollama import OllamaLLM
+        except ImportError as e:
+            raise _need("langchain-ollama", provider) from e
+        return OllamaLLM(model=name, **kwargs)
+    if provider in ("hf", "huggingface"):
+        try:
+            from langchain_huggingface import HuggingFacePipeline
+        except ImportError as e:
+            raise _need("langchain-huggingface transformers", provider) from e
+        return HuggingFacePipeline.from_model_id(model_id=name, task="text-generation",
+                                                 pipeline_kwargs={"max_new_tokens": 512})
+    provider = {"gemini": "google_genai", "google": "google_genai",
+                "mistral": "mistralai"}.get(provider, provider)
+    try:
+        from langchain.chat_models import init_chat_model
+    except ImportError as e:  # pragma: no cover
+        raise _need("langchain", provider) from e
+    try:
+        return init_chat_model(name, model_provider=provider, **kwargs)
+    except ImportError as e:
+        package = {"openai": "langchain-openai", "anthropic": "langchain-anthropic",
+                   "google_genai": "langchain-google-genai", "groq": "langchain-groq",
+                   "mistralai": "langchain-mistralai", "cohere": "langchain-cohere",
+                   "together": "langchain-together", "bedrock": "langchain-aws",
+                   "azure": "langchain-openai"}.get(provider, f"langchain-{provider}")
+        raise _need(package, provider) from e
+
+
+def make_embeddings(embeddings: Any) -> Any:
+    """Build LangChain embeddings from ``"provider:model"`` (default provider: Ollama).
+
+    Examples: ``"mxbai-embed-large"``, ``"ollama:nomic-embed-text"``,
+    ``"openai:text-embedding-3-small"``,
+    ``"hf:sentence-transformers/all-MiniLM-L6-v2"`` (runs locally, no server).
+    """
+    if not isinstance(embeddings, str):
+        return embeddings
+    provider, name = _split_provider(embeddings)
+    if provider == "ollama":
+        try:
+            from langchain_ollama import OllamaEmbeddings
+        except ImportError as e:
+            raise _need("langchain-ollama", provider) from e
+        return OllamaEmbeddings(model=name)
+    if provider in ("hf", "huggingface", "sentence-transformers"):
+        try:
+            from langchain_huggingface import HuggingFaceEmbeddings
+        except ImportError:
+            try:
+                from langchain_community.embeddings import HuggingFaceEmbeddings
+            except ImportError as e:
+                raise _need("langchain-huggingface sentence-transformers", provider) from e
+        return HuggingFaceEmbeddings(model_name=name)
+    if provider == "openai":
+        try:
+            from langchain_openai import OpenAIEmbeddings
+        except ImportError as e:
+            raise _need("langchain-openai", provider) from e
+        return OpenAIEmbeddings(model=name)
+    if provider in ("google", "gemini"):
+        try:
+            from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        except ImportError as e:
+            raise _need("langchain-google-genai", provider) from e
+        return GoogleGenerativeAIEmbeddings(model=name)
+    if provider == "cohere":
+        try:
+            from langchain_cohere import CohereEmbeddings
+        except ImportError as e:
+            raise _need("langchain-cohere", provider) from e
+        return CohereEmbeddings(model=name)
+    if provider in ("mistral", "mistralai"):
+        try:
+            from langchain_mistralai import MistralAIEmbeddings
+        except ImportError as e:
+            raise _need("langchain-mistralai", provider) from e
+        return MistralAIEmbeddings(model=name)
+    if provider == "fake":  # offline testing
+        from langchain_core.embeddings import DeterministicFakeEmbedding
+
+        return DeterministicFakeEmbedding(size=int(name or 64))
+    raise ValueError(f"Unknown embeddings provider: {provider}")
+
+
 class QueryResult(TypedDict):
     """Result from a query operation."""
     answer: str
@@ -39,19 +155,32 @@ class QueryResult(TypedDict):
 
 class QAAgent:
     """
-    RAG-based Question Answering Agent using FAISS and Ollama.
+    RAG-based Question Answering Agent using FAISS.
+
+    Runs fully locally with Ollama by default; any other LLM or embedding
+    provider can be plugged in.
     
     Args:
-        data: DataFrame or list of dictionaries containing source data
-        page_content_fields: Field(s) to use as document content
+        data: DataFrame, list of dictionaries, or a path to documents (a
+            PDF/Word/text/HTML file or a folder of them)
+        page_content_fields: Field(s) to use as document content (not
+            needed for documents)
         metadata_fields: Fields to include as metadata (optional)
-        llm_model: Ollama model for generation (default: "llama3.2")
+        llm_model: The LLM: ``"llama3.2"`` (Ollama), ``"openai:gpt-4o-mini"``,
+            ``"anthropic:claude-sonnet-4-5"``, ... or any LangChain model object
         k: Number of documents to retrieve (default: 5)
-        embedding_model: Ollama model for embeddings (default: "mxbai-embed-large")
+        embedding_model: The embeddings: ``"mxbai-embed-large"`` (Ollama),
+            ``"hf:sentence-transformers/all-MiniLM-L6-v2"``,
+            ``"openai:text-embedding-3-small"``, ... or a LangChain
+            embeddings object
         db_location: Directory for vector database storage
         collection_name: Name of the collection
         prompt_template: Custom prompt template (optional)
         system_prompt: System prompt for the agent
+        llm: Alias for ``llm_model``
+        embeddings: Alias for ``embedding_model``
+        rebuild: Rebuild the index even if one exists at ``db_location``
+        chunk_size: Characters per chunk when indexing documents
         
     Example:
         >>> import pandas as pd
@@ -64,6 +193,9 @@ class QAAgent:
         ... )
         >>> result = agent.query("What are the best rated items?")
         >>> print(result["answer"])
+
+        >>> agent = QAAgent.from_files("policies/", llm="openai:gpt-4o-mini")
+        >>> agent.ask("How many sick days do employees get?")
     """
 
     DEFAULT_TEMPLATE = """
@@ -90,18 +222,42 @@ Provide a clear and concise answer.
         collection_name: str = "documents",
         prompt_template: str | None = None,
         system_prompt: str = "You are an expert in answering questions about the provided information.",
+        llm: Any = None,
+        embeddings: Any = None,
+        rebuild: bool = False,
+        chunk_size: int = 1000,
+        chunk_overlap: int = 150,
+        temperature: float | None = None,
     ):
-        self.llm_model = llm_model
+        llm_model = llm if llm is not None else llm_model
+        embedding_model = embeddings if embeddings is not None else embedding_model
+        self.llm_model = llm_model if isinstance(llm_model, str) else type(llm_model).__name__
         self.k = k
         self.db_location = Path(db_location)
         self.collection_name = collection_name
         self.system_prompt = system_prompt
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
         
         # Initialize embeddings
-        self.embeddings = OllamaEmbeddings(model=embedding_model)
+        self.embeddings = make_embeddings(embedding_model)
+
+        # A path means documents on disk (PDF, Word, text, HTML, CSV ...)
+        if isinstance(data, (str, Path)):
+            from .io import load_documents
+
+            data = load_documents(data, chunk_size=chunk_size, overlap=chunk_overlap)
+            if not data:
+                raise ValueError("No readable documents found.")
+            page_content_fields = page_content_fields or "text"
+            metadata_fields = metadata_fields or ["source", "page", "row"]
         
         # Load or create vector store
         index_path = self.db_location / collection_name
+        if rebuild and index_path.exists():
+            import shutil
+
+            shutil.rmtree(index_path)
         if index_path.exists():
             self.vector_store = FAISS.load_local(
                 folder_path=str(index_path),
@@ -130,7 +286,7 @@ Provide a clear and concise answer.
         )
         
         # Set up LLM
-        self.model = OllamaLLM(model=llm_model)
+        self.model = make_llm(llm_model, temperature)
         
         # Set up prompt. OllamaLLM is a plain text-completion model, so use a
         # string PromptTemplate (a ChatPromptTemplate would be rendered as
@@ -232,6 +388,38 @@ Provide a clear and concise answer.
         self.vector_store.save_local(str(index_path))
         
         return len(documents)
+
+    def add_files(self, source: Any) -> int:
+        """Index more documents (a file, a folder, or a list of them)."""
+        from .io import load_documents
+
+        records = load_documents(source, chunk_size=self.chunk_size, overlap=self.chunk_overlap)
+        return self.add_documents(records, "text", ["source", "page", "row"])
+
+    @classmethod
+    def from_files(cls, source: Any, **kwargs: Any) -> "QAAgent":
+        """Build an agent over documents: a file, a folder, or a list of them.
+
+        Supports PDF, Word (.docx), text, Markdown, HTML, CSV, Excel and JSON.
+        Other options are those of the constructor (``llm=``, ``embeddings=``,
+        ``k=``, ``system_prompt=`` ...).
+        """
+        kwargs.setdefault("rebuild", True)
+        return cls(data=str(source) if isinstance(source, Path) else source, **kwargs) \
+            if isinstance(source, (str, Path)) else cls._from_many(source, **kwargs)
+
+    @classmethod
+    def _from_many(cls, sources: Any, **kwargs: Any) -> "QAAgent":
+        from .io import load_documents
+
+        records = load_documents(sources, chunk_size=kwargs.get("chunk_size", 1000),
+                                 overlap=kwargs.get("chunk_overlap", 150))
+        return cls(data=records, page_content_fields="text",
+                   metadata_fields=["source", "page", "row"], **kwargs)
+
+    def ask(self, question: str, return_sources: bool = False) -> QueryResult | str:
+        """Alias of :meth:`query`."""
+        return self.query(question, return_sources=return_sources)
 
     def similarity_search(self, query: str, k: int | None = None) -> list[Document]:
         """

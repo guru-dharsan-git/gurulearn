@@ -18,9 +18,10 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import (
     accuracy_score, classification_report, confusion_matrix,
-    f1_score, mean_absolute_error, mean_squared_error, r2_score
+    f1_score, get_scorer, make_scorer, mean_absolute_error, mean_squared_error, r2_score
 )
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
@@ -51,7 +52,58 @@ except ImportError:
     HAS_LIGHTGBM = False
 
 
+from .base import FORMAT_KEY, TYPE_KEY, GuruModel, hybridmethod
+
 TaskType = Literal["regression", "classification", "auto"]
+
+# Friendly metric names -> scikit-learn scorer names. "{avg}" is replaced by
+# "" for binary targets and "_weighted" for multi-class targets.
+METRIC_ALIASES: dict[str, str] = {
+    "accuracy": "accuracy",
+    "balanced_accuracy": "balanced_accuracy",
+    "f1": "f1{avg}",
+    "recall": "recall{avg}",
+    "sensitivity": "recall{avg}",
+    "precision": "precision{avg}",
+    "roc_auc": "roc_auc{ovr}",
+    "auc": "roc_auc{ovr}",
+    "r2": "r2",
+    "mae": "neg_mean_absolute_error",
+    "mse": "neg_mean_squared_error",
+    "rmse": "neg_root_mean_squared_error",
+    "mape": "neg_mean_absolute_percentage_error",
+    "median_ae": "neg_median_absolute_error",
+}
+
+# A text column whose values average more than this many characters, and
+# that has many distinct values, is treated as free text (TF-IDF) instead
+# of a category (one-hot).
+_FREE_TEXT_MIN_CHARS = 25
+
+
+def _resolve_scoring(metric: Any, task_type: str, n_classes: int = 2):
+    """Turn a metric name or function into something cross_val_score accepts."""
+    if metric is None:
+        return "r2" if task_type == "regression" else "accuracy"
+    if callable(metric) and not isinstance(metric, str):
+        # A plain function f(y_true, y_pred) -> score (higher is better)
+        if hasattr(metric, "_score_func") or hasattr(metric, "_sign"):
+            return metric  # already a scorer
+        return make_scorer(metric)
+    name = str(metric).lower()
+    if name in METRIC_ALIASES:
+        multiclass = n_classes > 2
+        name = METRIC_ALIASES[name].format(
+            avg="_weighted" if multiclass else "",
+            ovr="_ovr_weighted" if multiclass else "",
+        )
+    get_scorer(name)  # raises a clear error for unknown names
+    return name
+
+
+def _scorer_value(scoring, estimator, X, y) -> float:
+    return float(get_scorer(scoring)(estimator, X, y) if isinstance(scoring, str)
+                 else scoring(estimator, X, y))
 
 
 def _make_one_hot_encoder() -> OneHotEncoder:
@@ -79,6 +131,17 @@ def _is_categorical_like(series: pd.Series) -> bool:
         or isinstance(dtype, pd.CategoricalDtype)
         or pd.api.types.is_bool_dtype(dtype)
     )
+
+
+class _TextColumn(BaseEstimator, TransformerMixin):
+    """Pick one free-text column as a list of strings (for TF-IDF)."""
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+        col = pd.DataFrame(X).iloc[:, 0]
+        return col.astype(object).where(col.notna(), "").astype(str).tolist()
 
 
 class _ObjectCaster(BaseEstimator, TransformerMixin):
@@ -112,10 +175,14 @@ class ModelMetrics:
     train_f1: float | None = None
     test_f1: float | None = None
     classification_report: str | None = None
+    # Metric you asked for with ``metric=`` (e.g. {"test_recall": 0.91})
+    extra: dict[str, float] = field(default_factory=dict)
     
-    def to_dict(self) -> dict[str, float | str | None]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary, excluding None values."""
-        return {k: v for k, v in self.__dict__.items() if v is not None}
+        out = {k: v for k, v in self.__dict__.items() if v is not None and k != "extra"}
+        out.update(self.extra)
+        return out
 
 
 @dataclass
@@ -129,7 +196,7 @@ class ModelResult:
     task_type: str
 
 
-class MLModelAnalysis:
+class MLModelAnalysis(GuruModel):
     """
     Automated Machine Learning model analysis and training.
     
@@ -139,7 +206,26 @@ class MLModelAnalysis:
     Args:
         task_type: Type of task ('regression', 'classification', or 'auto')
         auto_feature_engineering: Whether to automatically engineer date features
-        
+        metric: What "best model" means. A name such as ``"accuracy"``,
+            ``"f1"``, ``"recall"``, ``"roc_auc"``, ``"r2"``, ``"mae"``,
+            ``"rmse"``, ``"mape"``, any scikit-learn scorer name, or a
+            function ``f(y_true, y_pred)`` where higher is better.
+            Use ``"recall"`` or ``"f1"`` for rare events such as fraud or
+            disease, where accuracy is misleading.
+        class_weight: ``"balanced"`` to give rare classes more weight in
+            every model that supports it, or a dict ``{label: weight}``.
+        models: Which models to try. ``None`` tries all built-in ones; a list
+            of names limits the search; a dict ``{name: estimator}`` or a
+            single scikit-learn compatible estimator (XGBoost, CatBoost,
+            your own ...) adds or replaces models.
+        preprocessor: Your own scikit-learn transformer to use instead of the
+            automatic one (imputation, scaling, one-hot, TF-IDF).
+        text_columns: Columns to treat as free text (TF-IDF). ``None``
+            detects long text automatically; ``[]`` turns it off.
+        cv: Cross-validation folds used to compare models.
+        random_state: Seed for splits and models.
+        verbose: Print progress and metrics.
+
     Example:
         >>> analyzer = MLModelAnalysis(task_type="auto")
         >>> result = analyzer.train_and_evaluate(
@@ -150,13 +236,37 @@ class MLModelAnalysis:
         >>> prediction = analyzer.predict({"feature1": 25, "feature2": "category_a"})
     """
 
+    gurulearn_type = "tabular"
+
     def __init__(
         self, 
         task_type: TaskType = "auto",
-        auto_feature_engineering: bool = True
+        auto_feature_engineering: bool = True,
+        metric: str | Any | None = None,
+        class_weight: str | dict | None = None,
+        models: Any = None,
+        preprocessor: Any = None,
+        text_columns: list[str] | None = None,
+        cv: int = 5,
+        random_state: int = 42,
+        verbose: bool = True,
     ):
+        if task_type not in ("auto", "regression", "classification"):
+            raise ValueError("task_type must be 'auto', 'regression' or 'classification'")
         self.task_type = task_type
         self.auto_feature_engineering = auto_feature_engineering
+        self.metric = metric
+        self.class_weight = class_weight
+        self.custom_preprocessor = preprocessor
+        self.text_columns = text_columns
+        self.cv = cv
+        self.random_state = random_state
+        self.verbose = verbose
+        self.result: ModelResult | None = None
+        self.model_scores: dict[str, float] = {}
+        self._text_columns: list[str] = []
+        self._schema: list[dict[str, Any]] = []
+        self._holdout: tuple[pd.DataFrame, np.ndarray] | None = None
         self.model: Pipeline | None = None
         self.preprocessor: ColumnTransformer | None = None
         self.feature_names: list[str] = []
@@ -165,6 +275,110 @@ class MLModelAnalysis:
         self._feature_columns: list[str] = []
         self._date_columns: list[str] = []
         self._initialize_models()
+        self._apply_model_choice(models)
+
+    # ------------------------------------------------------------------
+    # Model registry
+    # ------------------------------------------------------------------
+    def _log(self, *args: Any) -> None:
+        if self.verbose:
+            print(*args)
+
+    def _apply_model_choice(self, models: Any) -> None:
+        """Restrict or extend the candidate models (see ``models`` argument)."""
+        if models is None:
+            return
+        if isinstance(models, str):
+            models = [models]
+        if isinstance(models, (list, tuple, set)) and all(isinstance(m, str) for m in models):
+            unknown = [m for m in models
+                       if m not in self.regression_models and m not in self.classification_models]
+            if unknown:
+                raise ValueError(
+                    f"Unknown model(s) {unknown}. Built-in: "
+                    f"{sorted(set(self.regression_models) | set(self.classification_models))}"
+                )
+            self.regression_models = {k: v for k, v in self.regression_models.items() if k in models}
+            self.classification_models = {
+                k: v for k, v in self.classification_models.items() if k in models
+            }
+            return
+        if hasattr(models, "fit") and not isinstance(models, dict):
+            models = {type(models).__name__.lower(): models}
+        if isinstance(models, (list, tuple)):
+            models = {type(m).__name__.lower(): m for m in models}
+        if not isinstance(models, dict):
+            raise TypeError("models must be None, a list of names, an estimator or a dict")
+        self.regression_models, self.classification_models = {}, {}
+        for name, est in models.items():
+            self.add_model(name, est)
+
+    def add_model(self, name: str, estimator: Any, task: str | None = None) -> "MLModelAnalysis":
+        """Add any scikit-learn compatible estimator to the candidates.
+
+        Args:
+            name: Name used in comparisons and reports.
+            estimator: An unfitted estimator (needs ``fit`` and ``predict``).
+            task: ``"regression"``, ``"classification"`` or None to infer
+                it from the estimator.
+        """
+        if not hasattr(estimator, "fit") or not hasattr(estimator, "predict"):
+            raise TypeError(f"{name!r} is not an estimator (needs fit and predict)")
+        if task is None:
+            est_type = getattr(estimator, "_estimator_type", None)
+            try:  # scikit-learn >= 1.6
+                from sklearn.utils import get_tags
+
+                est_type = get_tags(estimator).estimator_type or est_type
+            except Exception:
+                pass
+            task = {"regressor": "regression", "classifier": "classification"}.get(est_type)
+        if task in (None, "regression"):
+            self.regression_models[name] = estimator
+        if task in (None, "classification"):
+            self.classification_models[name] = estimator
+        return self
+
+    @property
+    def available_models(self) -> dict[str, list[str]]:
+        return {"regression": list(self.regression_models),
+                "classification": list(self.classification_models)}
+
+    def _prepare_estimator(self, estimator: Any, task_type: str) -> Any:
+        est = clone(estimator)
+        if task_type == "classification" and self.class_weight is not None:
+            params = est.get_params()
+            if "class_weight" in params:
+                cw = self.class_weight
+                if isinstance(cw, dict) and self._label_encoder is not None:
+                    classes = [str(c) for c in self._label_encoder.classes_]
+                    cw = {classes.index(str(k)): v for k, v in cw.items() if str(k) in classes}
+                est.set_params(class_weight=cw)
+        if "random_state" in est.get_params() and est.get_params()["random_state"] is None:
+            try:
+                est.set_params(random_state=self.random_state)
+            except ValueError:
+                pass
+        return est
+
+    def _sample_weight(self, y: np.ndarray, estimator: Any) -> np.ndarray | None:
+        """Balanced sample weights for models without a class_weight option."""
+        if self.class_weight is None or "class_weight" in estimator.get_params():
+            return None
+        try:
+            import inspect
+
+            if "sample_weight" not in inspect.signature(estimator.fit).parameters:
+                return None
+        except (TypeError, ValueError):
+            return None
+        from sklearn.utils.class_weight import compute_sample_weight
+
+        cw = self.class_weight
+        if isinstance(cw, dict) and self._label_encoder is not None:
+            classes = [str(c) for c in self._label_encoder.classes_]
+            cw = {classes.index(str(k)): v for k, v in cw.items() if str(k) in classes}
+        return compute_sample_weight(cw, y)
 
     def _initialize_models(self) -> None:
         """Initialize available models for both tasks."""
@@ -291,14 +505,43 @@ class MLModelAnalysis:
         df = df.drop(columns=date_cols)
         return df
 
-    def _create_preprocessor(self, X: pd.DataFrame) -> ColumnTransformer:
+    def _find_text_columns(self, X: pd.DataFrame) -> list[str]:
+        """Columns holding free text (notes, reviews, descriptions)."""
+        if self.text_columns is not None:
+            missing = [c for c in self.text_columns if c not in X.columns]
+            if missing:
+                raise ValueError(f"text_columns not found in data: {missing}")
+            return list(self.text_columns)
+        found = []
+        for col in X.columns:
+            series = X[col]
+            if pd.api.types.is_bool_dtype(series.dtype) or isinstance(series.dtype, pd.CategoricalDtype):
+                continue
+            if not (pd.api.types.is_object_dtype(series.dtype) or pd.api.types.is_string_dtype(series.dtype)):
+                continue
+            values = series.dropna().astype(str)
+            if values.empty:
+                continue
+            many_distinct = values.nunique() > max(20, 0.3 * len(values))
+            long = values.str.len().mean() >= _FREE_TEXT_MIN_CHARS
+            wordy = values.str.count(r"\s+").mean() >= 2
+            if many_distinct and long and wordy:
+                found.append(col)
+        return found
+
+    def _create_preprocessor(self, X: pd.DataFrame) -> Any:
         """Create preprocessing pipeline for features."""
-        categorical_features = [c for c in X.columns if _is_categorical_like(X[c])]
+        if self.custom_preprocessor is not None:
+            return clone(self.custom_preprocessor)
+        text_features = [c for c in self._text_columns if c in X.columns]
+        categorical_features = [
+            c for c in X.columns if _is_categorical_like(X[c]) and c not in text_features
+        ]
         numeric_features = [
             c for c in X.columns
             if c not in categorical_features and pd.api.types.is_numeric_dtype(X[c].dtype)
         ]
-        if not numeric_features and not categorical_features:
+        if not numeric_features and not categorical_features and not text_features:
             raise ValueError("No usable feature columns found (need numeric or text columns).")
 
         transformers = []
@@ -315,19 +558,34 @@ class MLModelAnalysis:
                 ("imputer", SimpleImputer(strategy="most_frequent")),
                 ("onehot", _make_one_hot_encoder()),
             ]), categorical_features))
+        for col in text_features:
+            transformers.append((f"text_{col}", Pipeline([
+                ("select", _TextColumn()),
+                ("tfidf", TfidfVectorizer(max_features=2000, ngram_range=(1, 2),
+                                          min_df=1, sublinear_tf=True)),
+            ]), [col]))
 
         # Columns that are neither numeric nor text (e.g. leftover datetimes)
         # are dropped: passing them through breaks most estimators.
-        return ColumnTransformer(transformers=transformers, remainder="drop")
+        # Dense output keeps every built-in model working (TF-IDF is sparse)
+        return ColumnTransformer(transformers=transformers, remainder="drop", sparse_threshold=0.0)
 
-    def _get_feature_names(self, preprocessor: ColumnTransformer, X: pd.DataFrame) -> list[str]:
+    def _get_feature_names(self, preprocessor: Any, X: pd.DataFrame) -> list[str]:
         """Extract feature names after preprocessing."""
         feature_names: list[str] = []
+        if not isinstance(preprocessor, ColumnTransformer):
+            try:
+                return [str(n) for n in preprocessor.get_feature_names_out()]
+            except Exception:
+                return [str(c) for c in X.columns]
         for name, transformer, features in preprocessor.transformers_:
             if name == "remainder" or transformer == "drop":
                 continue
             features = list(features)
             last_step = transformer.steps[-1][1] if isinstance(transformer, Pipeline) else transformer
+            if isinstance(last_step, TfidfVectorizer):
+                feature_names.extend(f"{features[0]}:{w}" for w in last_step.get_feature_names_out())
+                continue
             if isinstance(last_step, OneHotEncoder):
                 try:
                     feature_names.extend(str(n) for n in last_step.get_feature_names_out(features))
@@ -339,7 +597,9 @@ class MLModelAnalysis:
 
     def _prepare_frame(self, csv_file: str | Path | pd.DataFrame, target_column: str):
         """Load data, engineer date features and split into X / y."""
-        df = csv_file.copy() if isinstance(csv_file, pd.DataFrame) else pd.read_csv(csv_file)
+        from .io import read
+
+        df = read(csv_file)
         if target_column not in df.columns:
             raise ValueError(
                 f"Target column '{target_column}' not found. Available: {list(df.columns)}"
@@ -375,26 +635,40 @@ class MLModelAnalysis:
         return KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
 
     def _evaluate_model(
-        self, model, X: pd.DataFrame, y: np.ndarray, task_type: str, cv: int = 5
+        self, model, X: pd.DataFrame, y: np.ndarray, task_type: str, cv: int | None = None
     ) -> float:
         """Evaluate a model with cross-validation.
 
         The preprocessor is refit inside every fold, so no statistics from
         the validation fold leak into training.
         """
-        scoring = "r2" if task_type == "regression" else "accuracy"
-        splitter = self._make_cv(y, task_type, cv)
+        n_classes = len(np.unique(y)) if task_type == "classification" else 0
+        scoring = _resolve_scoring(self.metric, task_type, n_classes)
+        splitter = self._make_cv(y, task_type, cv or self.cv, self.random_state)
         if splitter is None:
             return -np.inf
+        model = self._prepare_estimator(model, task_type)
         pipeline = Pipeline([
             ("preprocessor", self._create_preprocessor(X)),
             ("model", model),
         ])
+        fit_params = {}
+        weights = self._sample_weight(y, model) if task_type == "classification" else None
+        if weights is not None:
+            fit_params["model__sample_weight"] = weights
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                scores = cross_val_score(pipeline, X, y, cv=splitter, scoring=scoring,
-                                         error_score="raise")
+                kwargs = {"error_score": "raise"}
+                if fit_params:
+                    try:  # scikit-learn >= 1.4
+                        scores = cross_val_score(pipeline, X, y, cv=splitter, scoring=scoring,
+                                                 params=fit_params, **kwargs)
+                    except TypeError:
+                        scores = cross_val_score(pipeline, X, y, cv=splitter, scoring=scoring,
+                                                 fit_params=fit_params, **kwargs)
+                else:
+                    scores = cross_val_score(pipeline, X, y, cv=splitter, scoring=scoring, **kwargs)
             return float(np.nanmean(scores))
         except Exception:
             return -np.inf
@@ -402,54 +676,96 @@ class MLModelAnalysis:
     def _auto_select_model(self, X: pd.DataFrame, y: np.ndarray, task_type: str) -> str:
         """Automatically select the best model."""
         models = self.regression_models if task_type == "regression" else self.classification_models
+        if not models:
+            raise ValueError(f"No {task_type} models to choose from. Add one with add_model().")
         best_score = -np.inf
         best_model_name = list(models.keys())[0]
-        
-        print("Evaluating models...")
+        self.model_scores = {}
+
+        metric_name = self.metric if isinstance(self.metric, str) else (
+            "custom" if self.metric is not None else ("r2" if task_type == "regression" else "accuracy"))
+        self._log(f"Evaluating models ({metric_name}, {self.cv}-fold CV)...")
         for name, model in models.items():
             try:
-                score = self._evaluate_model(clone(model), X, y, task_type)
-                print(f"  {name}: {score:.4f}")
+                score = self._evaluate_model(model, X, y, task_type)
+                self.model_scores[name] = score
+                self._log(f"  {name}: {score:.4f}")
                 if score > best_score:
                     best_score = score
                     best_model_name = name
             except Exception as e:
-                print(f"  {name}: Error - {e}")
+                self._log(f"  {name}: Error - {e}")
         
-        print(f"\nBest model: {best_model_name} (score: {best_score:.4f})")
+        self._log(f"\nBest model: {best_model_name} (score: {best_score:.4f})")
         return best_model_name
+
+    def _compute_metrics(self, y_train, train_pred, y_test, test_pred, task_type: str) -> ModelMetrics:
+        if task_type == "regression":
+            return ModelMetrics(
+                train_r2=r2_score(y_train, train_pred),
+                test_r2=r2_score(y_test, test_pred) if len(y_test) > 1 else None,
+                train_mse=mean_squared_error(y_train, train_pred),
+                test_mse=mean_squared_error(y_test, test_pred),
+                train_mae=mean_absolute_error(y_train, train_pred),
+                test_mae=mean_absolute_error(y_test, test_pred),
+            )
+        return ModelMetrics(
+            train_accuracy=accuracy_score(y_train, train_pred),
+            test_accuracy=accuracy_score(y_test, test_pred),
+            train_f1=f1_score(y_train, train_pred, average="weighted", zero_division=0),
+            test_f1=f1_score(y_test, test_pred, average="weighted", zero_division=0),
+            classification_report=classification_report(
+                y_test,
+                test_pred,
+                labels=np.arange(len(self._label_encoder.classes_)),
+                target_names=[str(c) for c in self._label_encoder.classes_],
+                zero_division=0,
+            ),
+        )
 
     def train_and_evaluate(
         self,
         csv_file: str | Path | pd.DataFrame,
         target_column: str,
         test_size: float = 0.2,
-        random_state: int = 42,
+        random_state: int | None = None,
         save_path: str | Path | None = None,
-        model_name: str | None = None
+        model_name: str | None = None,
+        drop_columns: list[str] | None = None,
     ) -> ModelResult:
         """
         Train and evaluate a model on the provided data.
         
         Args:
-            csv_file: Path to a CSV file, or a DataFrame
+            csv_file: Data: a DataFrame, or a path/URL to CSV, Excel, Parquet,
+                JSON ... (anything ``gurulearn.read`` understands)
             target_column: Name of the target column
             test_size: Fraction of data for testing
-            random_state: Random seed for reproducibility
+            random_state: Random seed for reproducibility (defaults to the
+                one given to the constructor)
             save_path: Path to save the trained model (optional)
             model_name: Specific model to use (auto-selects if None)
+            drop_columns: Columns to ignore, such as ids or names
             
         Returns:
             ModelResult with the trained pipeline and metrics
         """
+        if random_state is not None:
+            self.random_state = random_state
+        random_state = self.random_state
         X, y = self._prepare_frame(csv_file, target_column)
+        if drop_columns:
+            X = X.drop(columns=[c for c in drop_columns if c in X.columns])
         self.target_name = target_column
         self._feature_columns = list(X.columns)
+        self._text_columns = self._find_text_columns(X) if self.custom_preprocessor is None else []
+        if self._text_columns:
+            self._log(f"Free-text columns (TF-IDF): {self._text_columns}")
         
         # Detect task type
         if self.task_type == "auto":
             detected_type = self._detect_task_type(y)
-            print(f"Auto-detected task type: {detected_type}")
+            self._log(f"Auto-detected task type: {detected_type}")
         else:
             detected_type = self.task_type
         
@@ -476,12 +792,15 @@ class MLModelAnalysis:
         models = self.regression_models if detected_type == "regression" else self.classification_models
         
         if model_name is None:
-            model_name = self._auto_select_model(X_train_orig, y_train_orig, detected_type)
+            if len(models) == 1:
+                model_name = next(iter(models))
+            else:
+                model_name = self._auto_select_model(X_train_orig, y_train_orig, detected_type)
         
         if model_name not in models:
             raise ValueError(f"Unknown model: {model_name}. Available: {list(models.keys())}")
         
-        selected_model = clone(models[model_name])
+        selected_model = self._prepare_estimator(models[model_name], detected_type)
         self.preprocessor = self._create_preprocessor(X_train_orig)
         
         # Create full pipeline
@@ -489,52 +808,49 @@ class MLModelAnalysis:
             ("preprocessor", self.preprocessor),
             ("model", selected_model)
         ])
-        self.model.fit(X_train_orig, y_train_orig)
+        weights = (self._sample_weight(y_train_orig, selected_model)
+                   if detected_type == "classification" else None)
+        if weights is not None:
+            self.model.fit(X_train_orig, y_train_orig, model__sample_weight=weights)
+        else:
+            self.model.fit(X_train_orig, y_train_orig)
         self.feature_names = self._get_feature_names(self.preprocessor, X_train_orig)
+        self._holdout = (X_test_orig, y_test_orig)
+        self._schema = self._build_schema(X)
+        self.task_type_ = detected_type
         
         # Evaluate
         train_pred = self.model.predict(X_train_orig)
         test_pred = self.model.predict(X_test_orig)
-        
-        if detected_type == "regression":
-            metrics = ModelMetrics(
-                train_r2=r2_score(y_train_orig, train_pred),
-                test_r2=r2_score(y_test_orig, test_pred),
-                train_mse=mean_squared_error(y_train_orig, train_pred),
-                test_mse=mean_squared_error(y_test_orig, test_pred),
-                train_mae=mean_absolute_error(y_train_orig, train_pred),
-                test_mae=mean_absolute_error(y_test_orig, test_pred)
-            )
-        else:
-            metrics = ModelMetrics(
-                train_accuracy=accuracy_score(y_train_orig, train_pred),
-                test_accuracy=accuracy_score(y_test_orig, test_pred),
-                train_f1=f1_score(y_train_orig, train_pred, average="weighted", zero_division=0),
-                test_f1=f1_score(y_test_orig, test_pred, average="weighted", zero_division=0),
-                classification_report=classification_report(
-                    y_test_orig,
-                    test_pred,
-                    labels=np.arange(len(self._label_encoder.classes_)),
-                    target_names=[str(c) for c in self._label_encoder.classes_],
-                    zero_division=0,
-                )
-            )
+        metrics = self._compute_metrics(y_train_orig, train_pred, y_test_orig, test_pred, detected_type)
+        if self.metric is not None:
+            try:
+                n_classes = len(self._label_encoder.classes_) if self._label_encoder is not None else 0
+                scoring = _resolve_scoring(self.metric, detected_type, n_classes)
+                key = f"test_{self.metric if isinstance(self.metric, str) else 'custom'}"
+                value = _scorer_value(scoring, self.model, X_test_orig, y_test_orig)
+                if isinstance(scoring, str) and scoring.startswith("neg_"):
+                    value = -value  # report errors as positive numbers
+                if key not in metrics.to_dict():
+                    metrics.extra[key] = value
+            except Exception:
+                pass
         
         # Print metrics
-        print(f"\n{'=' * 40}")
-        print("Model Evaluation Metrics")
-        print("=" * 40)
-        for name, value in metrics.to_dict().items():
-            if isinstance(value, float):
-                print(f"{name}: {value:.4f}")
-            elif isinstance(value, str):
-                print(f"\n{name}:\n{value}")
+        if self.verbose:
+            print(f"\n{'=' * 40}")
+            print("Model Evaluation Metrics")
+            print("=" * 40)
+            for name, value in metrics.to_dict().items():
+                if isinstance(value, float):
+                    print(f"{name}: {value:.4f}")
+                elif isinstance(value, str):
+                    print(f"\n{name}:\n{value}")
+                elif isinstance(value, dict):
+                    for k, v in value.items():
+                        print(f"{k}: {v:.4f}")
         
-        # Save model
-        if save_path:
-            self._save_model(save_path, detected_type)
-        
-        return ModelResult(
+        self.result = ModelResult(
             pipeline=self.model,
             metrics=metrics,
             model_name=model_name,
@@ -543,12 +859,182 @@ class MLModelAnalysis:
             task_type=detected_type
         )
 
+        # Save model
+        if save_path:
+            self._save_model(save_path, detected_type)
+        
+        return self.result
+
+    # ------------------------------------------------------------------
+    # Unified API
+    # ------------------------------------------------------------------
+    @property
+    def is_fitted(self) -> bool:
+        return self.model is not None
+
+    def fit(self, data: Any, target: str | None = None, **kwargs: Any) -> "MLModelAnalysis":
+        """Train on ``data`` to predict the ``target`` column. Returns self.
+
+        Same options as :meth:`train_and_evaluate` (``test_size``,
+        ``model_name``, ``save_path``, ``drop_columns`` ...). The result is
+        kept in ``self.result``.
+        """
+        target = target or kwargs.pop("target_column", None)
+        if target is None:
+            raise ValueError("fit() needs target='<column to predict>'")
+        self.train_and_evaluate(data, target, **kwargs)
+        return self
+
+    def evaluate(self, data: Any = None, target: str | None = None) -> dict[str, Any]:
+        """Score the model on new labelled data (or the held-out test split)."""
+        if self.model is None:
+            raise ValueError("No model trained or loaded.")
+        task = self._task()
+        if data is None:
+            if self._holdout is None:
+                raise ValueError("Pass data= with the target column to evaluate.")
+            X, y = self._holdout
+            pred = self.model.predict(X)
+        else:
+            from .io import read
+
+            df = read(data)
+            target = target or self.target_name
+            if target not in df.columns:
+                raise ValueError(f"Target column '{target}' not found in data")
+            df = df[df[target].notna()]
+            y_raw = df[target]
+            pred = self.predict(df.drop(columns=[target]))
+            if self._label_encoder is not None:
+                # Compare labels as text so 1 / "1" / 1.0 all match
+                index = {str(c): i for i, c in enumerate(self._label_encoder.classes_)}
+                y = np.array([index.get(str(v), -1) for v in y_raw])
+                pred = np.array([index.get(str(v), -1) for v in pred])
+            else:
+                y = pd.to_numeric(y_raw).to_numpy(dtype=float)
+        if task == "regression":
+            out = {
+                "r2": float(r2_score(y, pred)) if len(y) > 1 else float("nan"),
+                "mae": float(mean_absolute_error(y, pred)),
+                "rmse": float(np.sqrt(mean_squared_error(y, pred))),
+            }
+        else:
+            out = {
+                "accuracy": float(accuracy_score(y, pred)),
+                "balanced_accuracy": float(_balanced_accuracy(y, pred)),
+                "f1": float(f1_score(y, pred, average="weighted", zero_division=0)),
+                "precision": float(_precision(y, pred)),
+                "recall": float(_recall(y, pred)),
+            }
+        out["n_samples"] = int(len(y))
+        return out
+
+    def predict_proba(self, input_data: dict[str, Any] | pd.DataFrame) -> pd.DataFrame:
+        """Class probabilities, one column per class (classification only)."""
+        if self.model is None:
+            raise ValueError("No model loaded.")
+        if self._label_encoder is None:
+            raise ValueError("predict_proba is only available for classification models.")
+        if not hasattr(self.model, "predict_proba"):
+            raise ValueError("The selected model does not provide probabilities.")
+        df = self._align(input_data)
+        proba = self.model.predict_proba(df)
+        return pd.DataFrame(proba, columns=[str(c) for c in self._label_encoder.classes_])
+
+    def _task(self) -> str:
+        return getattr(self, "task_type_", None) or (
+            "classification" if self._label_encoder is not None else "regression")
+
+    def _build_schema(self, X: pd.DataFrame) -> list[dict[str, Any]]:
+        schema = []
+        for col in X.columns:
+            s = X[col]
+            entry: dict[str, Any] = {"name": str(col)}
+            if col in self._text_columns:
+                entry["type"] = "text"
+            elif col in self._date_columns:
+                entry["type"] = "date"
+            elif pd.api.types.is_bool_dtype(s.dtype):
+                entry["type"] = "bool"
+            elif _is_categorical_like(s):
+                entry["type"] = "category"
+                entry["choices"] = [str(v) for v in s.dropna().astype(str).value_counts().index[:200]]
+            elif pd.api.types.is_numeric_dtype(s.dtype):
+                entry["type"] = "number"
+                if s.notna().any():
+                    entry["min"], entry["max"] = float(s.min()), float(s.max())
+                    entry["default"] = float(s.median())
+            else:
+                entry["type"] = "text"
+            schema.append(entry)
+        return schema
+
+    def input_schema(self) -> list[dict[str, Any]]:
+        if self._schema:
+            return self._schema
+        return [{"name": c, "type": "number"} for c in self._feature_columns]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "type": self.gurulearn_type,
+            "task": self._task() if self.model is not None else self.task_type,
+            "target": self.target_name,
+            "model": self.result.model_name if self.result else (
+                type(self.model.named_steps["model"]).__name__ if self.model is not None else None),
+            "metric": self.metric if isinstance(self.metric, str) else None,
+            "features": list(self._feature_columns),
+            "classes": [str(c) for c in self._label_encoder.classes_] if self._label_encoder is not None else None,
+            "model_scores": dict(self.model_scores),
+            "metrics": self.result.metrics.to_dict() if self.result else {},
+        }
+
+    def explain(self, data: Any = None, target: str | None = None, method: str = "auto",
+                top_n: int = 20, n_repeats: int = 5) -> pd.DataFrame:
+        """Which input columns drive the predictions?
+
+        Uses SHAP when installed (``method="shap"`` or ``"auto"``) and
+        otherwise permutation importance on the held-out data (or on
+        ``data`` when given). Returns a DataFrame sorted by importance,
+        measured on the original columns (not one-hot pieces).
+        """
+        from .explain import explain_tabular
+
+        return explain_tabular(self, data=data, target=target, method=method,
+                               top_n=top_n, n_repeats=n_repeats)
+
+    def explain_prediction(self, row: dict[str, Any] | pd.DataFrame, top_n: int = 10) -> pd.DataFrame:
+        """Why did the model make this prediction? (one row; needs ``shap``)."""
+        from .explain import explain_row
+
+        return explain_row(self, row, top_n=top_n)
+
+    def save(self, path: str | Path) -> Path:
+        """Save the trained model (``.joblib``)."""
+        if self.model is None:
+            raise ValueError("Nothing to save: train or load a model first.")
+        path = Path(path)
+        self._save_model(path, self._task())
+        return path
+
+    @hybridmethod
+    def load(cls, path: str | Path) -> "MLModelAnalysis":  # type: ignore[misc]
+        """``MLModelAnalysis.load(path)`` returns a new model loaded from ``path``."""
+        obj = cls(verbose=False)
+        obj.load_model(path)
+        return obj
+
+    @load.instancemethod
+    def load(self, path: str | Path) -> "MLModelAnalysis":  # noqa: F811
+        return self.load_model(path)
+
     def _save_model(self, path: str | Path, task_type: str) -> None:
         """Save the trained model."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         
         data = {
+            TYPE_KEY: self.gurulearn_type,
+            FORMAT_KEY: 2,
             "pipeline": self.model,
             "feature_names": self.feature_names,
             "target_name": self.target_name,
@@ -556,10 +1042,16 @@ class MLModelAnalysis:
             "label_encoder": self._label_encoder,
             "feature_columns": self._feature_columns,
             "date_columns": self._date_columns,
+            "text_columns": self._text_columns,
+            "schema": self._schema,
+            "model_scores": self.model_scores,
+            "metric": self.metric if isinstance(self.metric, str) else None,
+            "model_name": self.result.model_name if self.result else None,
+            "metrics": self.result.metrics.to_dict() if self.result else {},
         }
         
         joblib.dump(data, path)
-        print(f"\nModel saved to {path}")
+        self._log(f"\nModel saved to {path}")
 
     def load_model(self, path: str | Path) -> "MLModelAnalysis":
         """
@@ -576,29 +1068,35 @@ class MLModelAnalysis:
         self.feature_names = data["feature_names"]
         self.target_name = data["target_name"]
         self.task_type = data["task_type"]
+        self.task_type_ = data["task_type"]
         self._label_encoder = data.get("label_encoder")
         self._feature_columns = data.get("feature_columns", [])
         self._date_columns = data.get("date_columns", [])
+        self._text_columns = data.get("text_columns", [])
+        self._schema = data.get("schema", [])
+        self.model_scores = data.get("model_scores", {})
+        if data.get("metric"):
+            self.metric = data["metric"]
         self.preprocessor = self.model.named_steps["preprocessor"]
+        if data.get("model_name"):
+            self.result = ModelResult(
+                pipeline=self.model,
+                metrics=ModelMetrics(**{k: v for k, v in data.get("metrics", {}).items()
+                                        if k in ModelMetrics.__dataclass_fields__}),
+                model_name=data["model_name"],
+                feature_names=self.feature_names,
+                target_name=self.target_name,
+                task_type=self.task_type,
+            )
         
-        print(f"Model loaded from {path}")
+        self._log(f"Model loaded from {path}")
         return self
 
-    def predict(self, input_data: dict[str, Any] | pd.DataFrame) -> np.ndarray:
-        """
-        Make predictions with the trained model.
-        
-        Args:
-            input_data: Dictionary or DataFrame of features
-            
-        Returns:
-            Predictions array
-        """
-        if self.model is None:
-            raise ValueError("No model loaded. Call train_and_evaluate() or load_model() first.")
-        
+    def _align(self, input_data: dict[str, Any] | pd.DataFrame | list) -> pd.DataFrame:
         if isinstance(input_data, dict):
             df = pd.DataFrame([input_data])
+        elif isinstance(input_data, list):
+            df = pd.DataFrame(input_data)
         else:
             df = input_data.copy()
 
@@ -612,65 +1110,89 @@ class MLModelAnalysis:
                 if col not in df.columns:
                     df[col] = np.nan
             df = df[self._feature_columns]
+        return df
+
+    def predict(self, input_data: dict[str, Any] | pd.DataFrame | list) -> np.ndarray:
+        """
+        Make predictions with the trained model.
         
+        Args:
+            input_data: A dict (one row), a list of dicts, or a DataFrame
+            
+        Returns:
+            Predictions array
+        """
+        if self.model is None:
+            raise ValueError("No model loaded. Call fit() / train_and_evaluate() or load() first.")
+        
+        df = self._align(input_data)
         predictions = self.model.predict(df)
         
         # Decode labels for classification
         if self._label_encoder is not None:
-            predictions = self._label_encoder.inverse_transform(predictions)
+            predictions = self._label_encoder.inverse_transform(np.asarray(predictions).astype(int))
         
         return predictions
 
-    def plot_feature_importance(self, top_n: int = 20) -> None:
+    def feature_importance(self, top_n: int | None = None) -> pd.DataFrame:
+        """Model-based importance per (preprocessed) feature, if the model has it."""
+        if self.model is None:
+            raise ValueError("No model loaded.")
+        model = self.model.named_steps["model"]
+        if hasattr(model, "feature_importances_"):
+            importances = np.asarray(model.feature_importances_, dtype=float)
+        elif hasattr(model, "coef_"):
+            coef = np.abs(np.asarray(model.coef_, dtype=float))
+            importances = coef.mean(axis=0) if coef.ndim > 1 else coef
+        else:
+            return pd.DataFrame(columns=["feature", "importance"])
+        names = list(self.feature_names)
+        if len(names) != len(importances):
+            names = [f"feature_{i}" for i in range(len(importances))]
+        df = pd.DataFrame({"feature": names, "importance": importances})
+        df = df.sort_values("importance", ascending=False).reset_index(drop=True)
+        return df.head(top_n) if top_n else df
+
+    def plot_feature_importance(self, top_n: int = 20, save_path: str | Path | None = "feature_importance.png",
+                                show: bool = True) -> None:
         """
         Plot feature importance if available.
         
         Args:
             top_n: Number of top features to display
+            save_path: Where to save the PNG (None to skip saving)
+            show: Display the plot
         """
-        if self.model is None:
-            raise ValueError("No model loaded.")
-        
-        model = self.model.named_steps["model"]
-        
-        if hasattr(model, "feature_importances_"):
-            importances = model.feature_importances_
-        elif hasattr(model, "coef_"):
-            importances = np.abs(model.coef_).flatten()
-            if len(importances) != len(self.feature_names):
-                print("Feature importance not available for this model.")
-                return
-        else:
-            print("Feature importance not available for this model type.")
+        imp = self.feature_importance(top_n)
+        if imp.empty:
+            print("Feature importance not available for this model type. Try explain().")
             return
-        
-        # Sort by importance
-        indices = np.argsort(importances)[::-1][:top_n]
         
         import matplotlib.pyplot as plt
         
         plt.figure(figsize=(10, 6))
-        plt.barh(
-            [self.feature_names[i] if i < len(self.feature_names) else f"Feature {i}" for i in indices[::-1]],
-            importances[indices[::-1]]
-        )
+        plt.barh(imp["feature"][::-1], imp["importance"][::-1])
         plt.xlabel("Importance")
         plt.title("Feature Importance")
         plt.tight_layout()
-        plt.savefig("feature_importance.png", dpi=150)
-        plt.show()
+        if save_path:
+            plt.savefig(save_path, dpi=150)
+        if show:
+            plt.show()
+        else:
+            plt.close()
 
     def compare_models(
         self, 
         csv_file: str | Path | pd.DataFrame, 
         target_column: str, 
-        cv: int = 5
+        cv: int | None = None
     ) -> pd.DataFrame:
         """
         Compare all available models using cross-validation.
         
         Args:
-            csv_file: Path to a CSV file, or a DataFrame
+            csv_file: Data (DataFrame or any file ``gurulearn.read`` supports)
             target_column: Name of the target column
             cv: Number of cross-validation folds
             
@@ -678,6 +1200,8 @@ class MLModelAnalysis:
             DataFrame with model comparison results
         """
         X, y = self._prepare_frame(csv_file, target_column)
+        if self.custom_preprocessor is None:
+            self._text_columns = self._find_text_columns(X)
         
         # Detect task type
         if self.task_type == "auto":
@@ -686,7 +1210,8 @@ class MLModelAnalysis:
             detected_type = self.task_type
         
         if detected_type == "classification":
-            y = LabelEncoder().fit_transform(y.astype(str) if _is_categorical_like(y) else y)
+            self._label_encoder = LabelEncoder()
+            y = self._label_encoder.fit_transform(y.astype(str) if _is_categorical_like(y) else y)
         else:
             y = pd.to_numeric(y, errors="raise").to_numpy(dtype=float)
         
@@ -694,7 +1219,7 @@ class MLModelAnalysis:
         
         results = []
         for name, model in models.items():
-            score = self._evaluate_model(clone(model), X, y, detected_type, cv)
+            score = self._evaluate_model(model, X, y, detected_type, cv)
             if np.isfinite(score):
                 results.append({"Model": name, "Score": score})
             else:
@@ -703,7 +1228,30 @@ class MLModelAnalysis:
         comparison_df = pd.DataFrame(results).sort_values(
             "Score", ascending=False, na_position="last"
         )
-        print("\nModel Comparison:")
-        print(comparison_df.to_string(index=False))
+        self.model_scores = {r["Model"]: r["Score"] for r in results}
+        self._log("\nModel Comparison:")
+        self._log(comparison_df.to_string(index=False))
         
         return comparison_df
+
+
+def _balanced_accuracy(y, pred) -> float:
+    from sklearn.metrics import balanced_accuracy_score
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return balanced_accuracy_score(y, pred)
+
+
+def _precision(y, pred) -> float:
+    from sklearn.metrics import precision_score
+
+    avg = "binary" if len(np.unique(np.concatenate([np.asarray(y), np.asarray(pred)]))) <= 2 else "weighted"
+    return precision_score(y, pred, average=avg, zero_division=0)
+
+
+def _recall(y, pred) -> float:
+    from sklearn.metrics import recall_score
+
+    avg = "binary" if len(np.unique(np.concatenate([np.asarray(y), np.asarray(pred)]))) <= 2 else "weighted"
+    return recall_score(y, pred, average=avg, zero_division=0)

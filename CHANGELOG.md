@@ -1,5 +1,47 @@
 # Changelog
 
+## 6.1.0 — usable in every field
+
+Nothing is removed or renamed: code written for 6.0 keeps working.
+
+### One API for every model
+- Every model now has `fit`, `predict`, `evaluate`, `save` and `Model.load(path)`; `gurulearn.load(path)` opens any saved model (including files from 6.0).
+- `gurulearn.auto(data, target=...)` looks at the data and trains the right model (tables, text, forecasting, anomalies, image / audio folders, document folders).
+- `gurulearn.read()` loads CSV (delimiter detection), Excel, Parquet, Feather, JSON / JSONL, pickle, HDF5, XML, HTML tables, SPSS, Stata, SAS, URLs and SQL databases.
+- `gurulearn.load_documents()` reads PDF, Word, text, Markdown, HTML and tables into chunks.
+
+### MLModelAnalysis
+- `metric=` chooses what "best" means (accuracy, f1, recall, precision, roc_auc, r2, mae, rmse, mape, any scikit-learn scorer or your own function).
+- `class_weight="balanced"` for rare events (fraud, disease, churn), using sample weights for models without a class_weight option.
+- `models=` limits the search or adds any scikit-learn compatible estimator; `add_model()`; `preprocessor=` for your own preprocessing.
+- Free-text columns are detected and encoded with TF-IDF instead of one-hot.
+- `evaluate()`, `predict_proba()`, `explain()` (SHAP or permutation importance on original columns), `explain_prediction()`, `feature_importance()`; `drop_columns=` in training; `verbose=False` for quiet runs.
+- `predict()` accepts a list of dicts.
+
+### ImageClassifier
+- Any torchvision model name and any timm / Hugging Face Hub model (`"timm:..."`), or your own `nn.Module` (`model=`).
+- `class_weight`, `augment`, `image_size`, `val_split`, `patience` (early stopping) and `pretrained` options; training from a DataFrame.
+- `evaluate()`; `ImageClassifier.load(path)` returns a ready classifier; `predict()` accepts lists, PIL images and arrays.
+
+### QAAgent
+- Any LLM and embeddings provider through `"provider:model"` strings (`ollama`, `openai`, `anthropic`, `google`, `groq`, `mistral`, `cohere`, `hf`) or LangChain objects; Ollama stays the default.
+- `QAAgent.from_files()` / `add_files()` for PDFs, Word files and folders; `ask()`; `rebuild=`.
+
+### New models
+- `TextClassifier`: sentiment, ticket routing, note coding ... (TF-IDF by default, sentence-transformer embeddings optional).
+- `Forecaster`: one or many time series, automatic frequency / seasonality, back-tested model choice, prediction ranges.
+- `AnomalyDetector`: unsupervised outlier detection with explanations and optional precision / recall.
+- `ImageEnhancer`: presets for CT, X-ray, MRI, ultrasound, microscopy, documents, photos, low light and satellite images, or your own steps.
+
+### Explain, report and share
+- `model.report("report.html")`: a self-contained HTML report.
+- `model.serve()` (Gradio UI or FastAPI) and `model.export_app()` (app.py, model, requirements, Dockerfile); `gurulearn.serve(agent)` gives a chat UI.
+
+### Learn by field
+- `gurulearn.datasets`: 16 sample datasets for healthcare, finance, education, retail, business, customer service, agriculture, manufacturing, energy and research.
+- 18 runnable examples in `examples/`, 4 Colab notebooks in `notebooks/`, and a documentation site in `docs/`.
+- New extras: `docs`, `data`, `app`, `explain`, `nlp`.
+
 ## 6.0.1 — reliability and compatibility fixes
 
 Tested on two dependency sets:

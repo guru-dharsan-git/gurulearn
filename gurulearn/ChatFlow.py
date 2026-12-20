@@ -67,7 +67,11 @@ class FlowBot:
         >>> response = bot.process('user123', '')
     """
 
-    def __init__(self, data: pd.DataFrame, data_dir: str | Path = "user_data"):
+    def __init__(self, data: pd.DataFrame | str | Path | list, data_dir: str | Path = "user_data"):
+        if not isinstance(data, pd.DataFrame):
+            from .io import read
+
+            data = read(data)  # CSV, Excel, JSON, list of dicts ...
         data = data.reset_index(drop=True)  # unique labels for row lookups
         self.df = data.copy()
         self.df_display = data.copy()

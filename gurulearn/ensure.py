@@ -53,6 +53,23 @@ OPTIONAL_DEPENDENCIES = {
                              "pip": "langchain-ollama"},
         "faiss-cpu": {"import": "faiss", "min_version": "1.9.0", "pip": "faiss-cpu"},
     },
+    "docs": {
+        "pypdf": {"import": "pypdf", "min_version": "4.0.0", "pip": "pypdf"},
+        "python-docx": {"import": "docx", "min_version": "1.0.0", "pip": "python-docx"},
+    },
+    "data": {
+        "openpyxl": {"import": "openpyxl", "min_version": "3.1.0", "pip": "openpyxl"},
+        "pyarrow": {"import": "pyarrow", "min_version": "14.0.0", "pip": "pyarrow"},
+        "sqlalchemy": {"import": "sqlalchemy", "min_version": "2.0.0", "pip": "sqlalchemy"},
+    },
+    "app": {
+        "gradio": {"import": "gradio", "min_version": "4.0.0", "pip": "gradio"},
+        "fastapi": {"import": "fastapi", "min_version": "0.100.0", "pip": "fastapi"},
+        "uvicorn": {"import": "uvicorn", "min_version": "0.23.0", "pip": "uvicorn"},
+    },
+    "explain": {
+        "shap": {"import": "shap", "min_version": "0.44.0", "pip": "shap"},
+    },
     "ocr": {
         "torch": {"import": "torch", "min_version": "2.0.0", "pip": "torch"},
         "opencv": {"import": "cv2", "min_version": "4.8.0", "pip": "opencv-python-headless"},

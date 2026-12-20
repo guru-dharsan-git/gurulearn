@@ -5,19 +5,33 @@
 GuruLearn: A comprehensive Python library integrating machine learning,
 computer vision, audio processing, and conversational AI capabilities.
 
-Modules:
-    - FlowBot: Conversational flow management for chatbots
-    - CTScanProcessor: Medical image processing and denoising
+Quick start (works the same for any field: health, finance, retail, ...):
+
+    >>> import gurulearn as gl
+    >>> model = gl.auto("patients.csv", target="readmitted")  # picks the right tool
+    >>> model.predict({"age": 64, "bp": 140})
+    >>> model.report("report.html"); model.save("model.joblib")
+    >>> model = gl.load("model.joblib")
+
+Models (all share fit / predict / evaluate / save / load):
+    - MLModelAnalysis: AutoML for tables (classification & regression)
+    - TextClassifier: Classify text (sentiment, tickets, notes, ...)
+    - Forecaster: Time-series forecasting (sales, demand, prices, ...)
+    - AnomalyDetector: Find unusual rows (fraud, faults, outliers)
+    - ImageClassifier: Image classification (torchvision / timm backbones)
     - AudioRecognition: Audio classification with deep learning
-    - ImageClassifier: Image classification with multiple architectures
-    - MLModelAnalysis: Automated ML model training and evaluation
-    - QAAgent: RAG-based question answering with vector stores
+    - QAAgent: Question answering over your documents and tables (RAG)
+    - ImageEnhancer: Denoise / enhance images (CT, X-ray, documents, photos)
+    - CTScanProcessor: CT scan denoising (original API)
+    - FlowBot: Conversational flow management for chatbots
     - ocr: Character-level OCR with CTC decoding (training & inference)
+
+Helpers: read, load_documents, load, auto, datasets, make_report, export_app, serve
 """
 
 from __future__ import annotations
 
-__version__ = "6.0.1"  # keep in sync with pyproject.toml
+__version__ = "6.1.0"  # keep in sync with pyproject.toml
 __author__ = "Guru Dharsan T"
 __email__ = "gurudharsan123@gmail.com"
 
@@ -43,11 +57,24 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ImageClassifier": (".Image_Classification", "ImageClassifier"),
     "MLModelAnalysis": (".Machine_Learning", "MLModelAnalysis"),
     "QAAgent": (".AgentQA", "QAAgent"),
+    "TextClassifier": (".text", "TextClassifier"),
+    "Forecaster": (".forecast", "Forecaster"),
+    "AnomalyDetector": (".anomaly", "AnomalyDetector"),
+    "ImageEnhancer": (".enhance", "ImageEnhancer"),
+    # helpers
+    "read": (".io", "read"),
+    "load_documents": (".io", "load_documents"),
+    "load": (".loader", "load"),
+    "auto": (".loader", "auto"),
+    "make_report": (".report", "make_report"),
+    "export_app": (".deploy", "export_app"),
+    "serve": (".deploy", "serve"),
 }
 
 # Submodule lazy imports
 _LAZY_SUBMODULES: dict[str, str] = {
     "ocr": "gurulearn.ocr",
+    "datasets": "gurulearn.datasets",
 }
 
 __all__ = [
@@ -57,6 +84,18 @@ __all__ = [
     "ImageClassifier",
     "MLModelAnalysis",
     "QAAgent",
+    "TextClassifier",
+    "Forecaster",
+    "AnomalyDetector",
+    "ImageEnhancer",
+    "read",
+    "load_documents",
+    "load",
+    "auto",
+    "make_report",
+    "export_app",
+    "serve",
+    "datasets",
     "ocr",
     "check_dependencies",
     "__version__",

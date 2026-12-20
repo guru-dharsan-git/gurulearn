@@ -14,8 +14,8 @@ import gurulearn.AgentQA as qa  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
-    monkeypatch.setattr(qa, "OllamaEmbeddings", lambda model: DeterministicFakeEmbedding(size=16))
-    monkeypatch.setattr(qa, "OllamaLLM", lambda model: FakeListLLM(responses=["an answer"] * 5))
+    monkeypatch.setattr(qa, "make_embeddings", lambda spec: DeterministicFakeEmbedding(size=16))
+    monkeypatch.setattr(qa, "make_llm", lambda spec, temperature=None: FakeListLLM(responses=["an answer"] * 5))
 
 
 def test_build_query_reload(tmp_path):

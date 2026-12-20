@@ -28,6 +28,8 @@ except ImportError:
     from tensorflow import keras
     from tensorflow.keras import layers, Model, optimizers, callbacks
 
+from .base import GuruModel, hybridmethod
+
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 _METADATA_FILE = "audio_metadata.json"
 
@@ -62,7 +64,7 @@ class TrainingHistory:
     test_loss: float
 
 
-class AudioRecognition:
+class AudioRecognition(GuruModel):
     """
     Audio classification using CNN-LSTM architecture.
     
@@ -77,8 +79,11 @@ class AudioRecognition:
         >>> print(f"Predicted: {result.label} ({result.confidence:.2%})")
     """
 
+    gurulearn_type = "audio"
+
     def __init__(self, sample_rate: int = 16000, n_mfcc: int = 20):
         self.model: Model | None = None
+        self.history: TrainingHistory | None = None
         self.le = LabelEncoder()
         self.sample_rate = sample_rate
         self.n_mfcc = n_mfcc
@@ -509,7 +514,70 @@ class AudioRecognition:
                 self._feature_mean = np.asarray(meta["feature_mean"], dtype=np.float32)
                 self._feature_std = np.asarray(meta["feature_std"], dtype=np.float32)
 
-    def predict(self, input_wav: str | Path, model_dir: str | Path = "model_folder") -> PredictionResult:
+    # ------------------------------------------------------------------
+    # Unified API
+    # ------------------------------------------------------------------
+    @property
+    def is_fitted(self) -> bool:
+        return self.model is not None
+
+    def fit(self, data: str | Path, target: str | None = None, **kwargs: Any) -> "AudioRecognition":
+        """Train on a folder with one sub-folder per class. Returns self.
+
+        Options are those of :meth:`audiotrain` (``epochs``, ``model_dir`` ...).
+        """
+        self.history = self.audiotrain(data, **kwargs)
+        return self
+
+    def evaluate(self, data: str | Path, target: str | None = None) -> dict[str, Any]:
+        """Accuracy and per-class report on a labelled folder of audio files."""
+        from sklearn.metrics import accuracy_score, f1_score
+
+        if self.model is None:
+            raise ValueError("No model loaded.")
+        files, labels = self._list_files(data)
+        preds, truth = [], []
+        for f, label in zip(files, labels):
+            preds.append(self.predict(f).label)
+            truth.append(str(label))
+        return {
+            "accuracy": float(accuracy_score(truth, preds)),
+            "f1": float(f1_score(truth, preds, average="weighted", zero_division=0)),
+            "n_samples": len(truth),
+            "report": classification_report(truth, preds, zero_division=0),
+        }
+
+    def save(self, path: str | Path) -> Path:
+        """Save the model into the folder ``path``."""
+        if self.model is None:
+            raise ValueError("Nothing to save.")
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        self._save_model(path)
+        return path
+
+    @hybridmethod
+    def load(cls, path: str | Path) -> "AudioRecognition":  # type: ignore[misc]
+        """``AudioRecognition.load(folder)`` returns a trained model."""
+        obj = cls()
+        obj._load_model(path)
+        return obj
+
+    @load.instancemethod
+    def load(self, path: str | Path) -> "AudioRecognition":  # noqa: F811
+        self._load_model(path)
+        return self
+
+    def input_schema(self) -> list[dict[str, Any]]:
+        return [{"name": "audio", "type": "audio"}]
+
+    def summary(self) -> dict[str, Any]:
+        return {"type": self.gurulearn_type,
+                "classes": [self._label_mapping[k] for k in sorted(self._label_mapping, key=int)]
+                if self._label_mapping else [],
+                "sample_rate": self.sample_rate, "n_mfcc": self.n_mfcc}
+
+    def predict(self, input_wav: str | Path | list, model_dir: str | Path = "model_folder") -> PredictionResult:
         """
         Predict the class of an audio file.
         
@@ -520,6 +588,8 @@ class AudioRecognition:
         Returns:
             PredictionResult with label, class index, confidence, and probabilities
         """
+        if isinstance(input_wav, (list, tuple)):
+            return self.predict_batch(list(input_wav), model_dir)
         if self.model is None or not self._label_mapping:
             self._load_model(model_dir)
 

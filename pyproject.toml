@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gurulearn"
-version = "6.0.1"
-description = "Comprehensive AI/ML library integrating machine learning, computer vision, audio processing, and conversational AI"
+version = "6.1.0"
+description = "Machine learning for every field in a few lines: AutoML for tables, text classification, forecasting, anomaly detection, images, audio and chat-with-your-documents, with explanations, reports and one-command web apps"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
@@ -15,7 +15,9 @@ requires-python = ">=3.9"
 keywords = [
     "machine-learning", "deep-learning", "computer-vision", 
     "audio-processing", "nlp", "ai", "image-classification",
-    "medical-imaging", "chatbot", "rag", "ocr", "ctc"
+    "medical-imaging", "chatbot", "rag", "ocr", "ctc", "automl", "forecasting",
+    "time-series", "anomaly-detection", "fraud-detection", "text-classification",
+    "explainable-ai", "shap", "gradio", "no-code", "healthcare", "finance", "education"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -83,6 +85,37 @@ ocr = [
     "pyyaml>=6.0",
 ]
 
+# Read PDF and Word documents (QAAgent.from_files, gl.load_documents)
+docs = [
+    "pypdf>=4.0",
+    "python-docx>=1.0",
+]
+
+# Excel, Parquet and SQL databases for gl.read
+data = [
+    "openpyxl>=3.1",
+    "pyarrow>=14",
+    "sqlalchemy>=2.0",
+]
+
+# One-command web apps: model.serve() / model.export_app()
+app = [
+    "gradio>=4.0",
+    "fastapi>=0.100",
+    "uvicorn>=0.23",
+    "python-multipart>=0.0.6",
+]
+
+# SHAP explanations for model.explain()
+explain = [
+    "shap>=0.44",
+]
+
+# Semantic text embeddings for TextClassifier(embeddings=...)
+nlp = [
+    "sentence-transformers>=2.2",
+]
+
 # Extra ML models
 ml-extra = [
     "xgboost>=2.0",
@@ -109,12 +142,13 @@ dev = [
 
 # All dependencies (except GPU)
 full = [
-    "gurulearn[vision,audio,medical,agent,ml-extra,ocr]",
+    "gurulearn[vision,audio,medical,agent,ml-extra,ocr,docs,data,app,explain]",
 ]
 
 [project.urls]
 Homepage = "https://github.com/guru-dharsan-git/gurulearn"
 Documentation = "https://github.com/guru-dharsan-git/gurulearn#readme"
+Examples = "https://github.com/guru-dharsan-git/gurulearn/tree/main/examples"
 Repository = "https://github.com/guru-dharsan-git/gurulearn"
 Issues = "https://github.com/guru-dharsan-git/gurulearn/issues"
 

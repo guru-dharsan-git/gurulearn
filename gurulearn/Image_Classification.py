@@ -33,6 +33,8 @@ from torchvision.models import (
 )
 
 
+from .base import GuruModel, hybridmethod
+
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
@@ -176,9 +178,50 @@ class ImageDataset(Dataset):
             return placeholder, torch.tensor(self.labels[idx], dtype=torch.long)
 
 
-class ImageClassifier:
+def _replace_head(model: nn.Module, num_classes: int) -> nn.Module:
+    """Swap the last Linear layer of a pretrained network for a new one."""
+    for attr in ("fc", "classifier", "head", "heads"):
+        layer = getattr(model, attr, None)
+        if layer is None:
+            continue
+        if isinstance(layer, nn.Linear):
+            setattr(model, attr, nn.Linear(layer.in_features, num_classes))
+            return model
+        if isinstance(layer, nn.Sequential):
+            for i in range(len(layer) - 1, -1, -1):
+                if isinstance(layer[i], nn.Linear):
+                    layer[i] = nn.Linear(layer[i].in_features, num_classes)
+                    return model
+    if hasattr(model, "reset_classifier"):  # timm models
+        model.reset_classifier(num_classes)
+        return model
+    raise ValueError(
+        "Could not find the classification layer to replace; pass your own "
+        "nn.Module with the right number of outputs via model=."
+    )
+
+
+def _head_parameters(model: nn.Module) -> list[nn.Parameter]:
+    for attr in ("fc", "classifier", "head", "heads"):
+        layer = getattr(model, attr, None)
+        if isinstance(layer, nn.Module):
+            return list(layer.parameters())
+    if hasattr(model, "get_classifier"):
+        return list(model.get_classifier().parameters())
+    return []
+
+
+class ImageClassifier(GuruModel):
     """
     Image classifier with multiple backbone architectures.
+
+    Besides the built-in names (``resnet50``, ``mobilenet``, ``vit`` ...),
+    ``model_name`` accepts any torchvision model (``"resnet18"``,
+    ``"efficientnet_v2_s"``, ``"torchvision:regnet_y_400mf"``) and any timm /
+    Hugging Face Hub model (``"timm:convnext_nano"``,
+    ``"timm:hf-hub:timm/vit_small_patch16_224.augreg_in21k"``, needs
+    ``pip install timm``). You can also pass your own ``nn.Module`` with
+    ``model=``.
     
     Example:
         >>> classifier = ImageClassifier()
@@ -190,7 +233,10 @@ class ImageClassifier:
         >>> predictions = classifier.predict("test_image.jpg", top_k=3)
     """
 
+    gurulearn_type = "image"
+
     def __init__(self, device: str | None = None):
+        self.history: TrainingHistory | None = None
         self.device = torch.device(
             device if device else ("cuda" if torch.cuda.is_available() else "cpu")
         )
@@ -346,12 +392,54 @@ class ImageClassifier:
             "vit": lambda: self._build_vit(num_classes, finetune, pretrained),
         }
         
-        if model_name not in builders:
-            raise ValueError(f"Unknown model: {model_name}. Available: {list(builders.keys())}")
-        
         self.model_name = model_name
-        self.input_size = _INPUT_SIZES.get(model_name, (224, 224))
-        return builders[model_name]().to(self.device)
+        self.input_size = _INPUT_SIZES.get(model_name, self.input_size if model_name == "custom" else (224, 224))
+        if model_name in builders:
+            return builders[model_name]().to(self.device)
+        return self._build_external(model_name, num_classes, finetune, pretrained).to(self.device)
+
+    def _build_external(self, name: str, num_classes: int, finetune: bool,
+                        pretrained: bool) -> nn.Module:
+        """Build a torchvision (any name) or timm / Hugging Face model."""
+        if name.startswith("timm:"):
+            try:
+                import timm
+            except ImportError as e:
+                raise ImportError("timm models need: pip install timm") from e
+            model = timm.create_model(name[len("timm:"):], pretrained=pretrained,
+                                      num_classes=num_classes)
+            cfg = getattr(model, "pretrained_cfg", None) or getattr(model, "default_cfg", {}) or {}
+            size = cfg.get("input_size")
+            if size and len(size) == 3:
+                self.input_size = (int(size[1]), int(size[2]))
+        else:
+            tv_name = name[len("torchvision:"):] if name.startswith("torchvision:") else name
+            if not hasattr(models, "get_model"):
+                raise ValueError(f"Unknown model: {name}")
+            try:
+                model = models.get_model(tv_name, weights="DEFAULT" if pretrained else None)
+            except (ValueError, KeyError) as e:
+                builtin = ["simple_cnn", "vgg16", "resnet50", "mobilenet", "inceptionv3",
+                           "densenet", "efficientnet", "convnext", "vit"]
+                raise ValueError(
+                    f"Unknown model: {name}. Use one of {builtin}, any torchvision "
+                    f"model name, or 'timm:<name>'."
+                ) from e
+            if hasattr(model, "aux_logits"):
+                model.aux_logits = False
+                if hasattr(model, "AuxLogits"):
+                    model.AuxLogits = None
+            model = _replace_head(model, num_classes)
+        if not finetune:
+            for p in model.parameters():
+                p.requires_grad = False
+            head = _head_parameters(model)
+            for p in head:
+                p.requires_grad = True
+            if not head:  # could not find the head: train everything
+                for p in model.parameters():
+                    p.requires_grad = True
+        return model
 
     @staticmethod
     def _auto_model_name(dataset_size: int) -> str:
@@ -442,7 +530,15 @@ class ImageClassifier:
         learning_rate: float = 0.001,
         save_path: str | Path = "trained_model.pth",
         use_amp: bool = True,
-        save_plots: bool = True
+        save_plots: bool = True,
+        model: nn.Module | None = None,
+        data: pd.DataFrame | None = None,
+        class_weight: str | dict | None = None,
+        augment: bool | transforms.Compose = True,
+        image_size: tuple[int, int] | int | None = None,
+        val_split: float = 0.2,
+        patience: int | None = None,
+        pretrained: bool = True,
     ) -> tuple[nn.Module, TrainingHistory]:
         """
         Train an image classification model.
@@ -461,20 +557,36 @@ class ImageClassifier:
             save_path: Path to save the trained model
             use_amp: Use automatic mixed precision (CUDA only)
             save_plots: Whether to save training plots
+            model: Your own ``nn.Module`` (output size = number of classes)
+            data: A DataFrame with image paths and labels (instead of csv_file)
+            class_weight: ``"balanced"`` to up-weight rare classes, or a
+                dict ``{class_name: weight}``
+            augment: True for the default augmentation, False for none, or
+                your own torchvision transform
+            image_size: Input size, e.g. 224 or (256, 256)
+            val_split: Fraction held out for validation when no test_dir
+            patience: Stop early after this many epochs without improvement
+            pretrained: Start from ImageNet weights
             
         Returns:
             Tuple of (trained model, training history)
         """
         # 1. Index the data (transforms are attached once the input size is known)
-        if csv_file:
+        if csv_file is not None or data is not None:
             if not img_column or not label_column:
-                raise ValueError("img_column and label_column are required with csv_file")
-            df = pd.read_csv(csv_file)
-            base_dir = Path(csv_file).resolve().parent
+                raise ValueError("img_column and label_column are required with csv_file / data")
+            if data is not None:
+                df = data
+                base_dir = Path(csv_file).resolve().parent if csv_file else None
+            else:
+                from .io import read
+
+                df = read(csv_file)
+                base_dir = Path(csv_file).resolve().parent
             full = ImageDataset(dataframe=df, img_column=img_column,
                                 label_column=label_column, base_dir=base_dir)
             self.classes = full.classes
-            train_idx, val_idx = self._split_indices(full.labels)
+            train_idx, val_idx = self._split_indices(full.labels, val_split)
             train_base = full
             val_base = ImageDataset(dataframe=df, img_column=img_column,
                                     label_column=label_column, base_dir=base_dir,
@@ -491,7 +603,7 @@ class ImageClassifier:
                 val_idx = list(range(len(val_base)))
             else:
                 val_base = ImageDataset(img_dir=train_dir, classes=self.classes)
-                train_idx, val_idx = self._split_indices(train_base.labels)
+                train_idx, val_idx = self._split_indices(train_base.labels, val_split)
 
         if len(train_idx) == 0:
             raise ValueError("No training images found!")
@@ -499,19 +611,32 @@ class ImageClassifier:
             raise ValueError(f"Need at least 2 classes, found {len(self.classes)}: {self.classes}")
 
         # 2. Pick the architecture; this fixes the input size (e.g. 299 for Inception)
-        if model_name is None:
+        if model is not None:
+            model_name = "custom"
+        elif model_name is None:
             model_name = self._auto_model_name(len(train_idx))
-        self.input_size = _INPUT_SIZES.get(model_name, (224, 224))
+        if isinstance(image_size, int):
+            image_size = (image_size, image_size)
+        self.input_size = tuple(image_size) if image_size else _INPUT_SIZES.get(model_name, (224, 224))
+        if model is None and not image_size and str(model_name).startswith("timm:"):
+            # timm models know their own input size; build first to read it
+            self.model = self._select_model(len(self.classes), len(train_idx), model_name,
+                                            finetune, pretrained)
 
         # 3. Transforms: augmentation for training only
-        self.transform = transforms.Compose([
-            transforms.Resize(self.input_size),
-            transforms.RandomHorizontalFlip(),
-            transforms.RandomRotation(10),
-            transforms.ColorJitter(brightness=0.2, contrast=0.2),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)
-        ])
+        if isinstance(augment, transforms.Compose):
+            self.transform = augment
+        elif augment:
+            self.transform = transforms.Compose([
+                transforms.Resize(self.input_size),
+                transforms.RandomHorizontalFlip(),
+                transforms.RandomRotation(10),
+                transforms.ColorJitter(brightness=0.2, contrast=0.2),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)
+            ])
+        else:
+            self.transform = _eval_transform(self.input_size)
         val_transform = _eval_transform(self.input_size)
         train_base.transform, train_base.image_size = self.transform, self.input_size
         val_base.transform, val_base.image_size = val_transform, self.input_size
@@ -532,10 +657,29 @@ class ImageClassifier:
         print(f"Classes ({len(self.classes)}): {self.classes}")
 
         # Build model
-        self.model = self._select_model(len(self.classes), len(train_dataset), model_name, finetune)
+        if model is not None:
+            self.model = model.to(self.device)
+            self.model_name = "custom"
+        elif not (str(model_name).startswith("timm:") and not image_size and self.model is not None
+                  and self.model_name == model_name):
+            self.model = self._select_model(len(self.classes), len(train_dataset), model_name,
+                                            finetune, pretrained)
+            if image_size:
+                self.input_size = tuple(image_size)
         
         # Training setup
-        criterion = nn.CrossEntropyLoss()
+        weight = None
+        if class_weight is not None:
+            counts = np.bincount([train_base.labels[i] for i in train_idx],
+                                 minlength=len(self.classes)).astype(float)
+            if class_weight == "balanced":
+                w = counts.sum() / (len(self.classes) * np.maximum(counts, 1))
+            elif isinstance(class_weight, dict):
+                w = np.array([float(class_weight.get(c, 1.0)) for c in self.classes])
+            else:
+                raise ValueError("class_weight must be 'balanced' or a dict")
+            weight = torch.tensor(w, dtype=torch.float32, device=self.device)
+        criterion = nn.CrossEntropyLoss(weight=weight)
         optimizer = optim.AdamW(
             [p for p in self.model.parameters() if p.requires_grad],
             lr=learning_rate,
@@ -549,6 +693,7 @@ class ImageClassifier:
         # Training loop
         history = TrainingHistory()
         best_model_state = None
+        epochs_without_improvement = 0
 
         for epoch in range(epochs):
             train_loss, train_acc = self._train_epoch(self.model, train_loader, criterion, optimizer, scaler)
@@ -564,6 +709,7 @@ class ImageClassifier:
             
             score = val_acc if has_val else train_acc
             if best_model_state is None or score > history.best_val_acc:
+                epochs_without_improvement = 0
                 history.best_val_acc = score
                 # Deep copy: state_dict() returns live references to the
                 # weights, so a shallow .copy() keeps changing as training runs.
@@ -574,20 +720,124 @@ class ImageClassifier:
             print(f"Epoch {epoch+1}/{epochs} - "
                   f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f} - "
                   f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}")
+            if best_model_state is not None and score < history.best_val_acc:
+                epochs_without_improvement += 1
+            if patience is not None and epochs_without_improvement >= patience:
+                print(f"Early stopping: no improvement for {patience} epochs.")
+                break
 
         # Load best weights
         if best_model_state is not None:
             self.model.load_state_dict(best_model_state)
             print(f"\nBest validation accuracy: {history.best_val_acc:.4f}")
 
+        self.history = history
+        self._val_loader = val_loader
+
         # Save model
-        self.save_model(save_path)
+        if save_path:
+            self.save_model(save_path)
 
         # Save plots
         if save_plots:
-            self._save_plots(history, val_loader, Path(save_path).parent or Path("."))
+            self._save_plots(history, val_loader, Path(save_path or ".").parent or Path("."))
 
         return self.model, history
+
+    # ------------------------------------------------------------------
+    # Unified API
+    # ------------------------------------------------------------------
+    @property
+    def is_fitted(self) -> bool:
+        return self.model is not None
+
+    def fit(self, data: Any, target: str | None = None, image_column: str | None = None,
+            **kwargs: Any) -> "ImageClassifier":
+        """Train and return self.
+
+        ``data`` is a folder with one sub-folder per class, or a CSV / Excel
+        file or DataFrame with an image path column (``image_column``) and a
+        label column (``target``). Other options are those of :meth:`train`;
+        ``save_path`` defaults to None here (call :meth:`save`).
+        """
+        kwargs.setdefault("save_path", None)
+        kwargs.setdefault("save_plots", False)
+        if isinstance(data, pd.DataFrame):
+            self.train(data=data, img_column=image_column or _guess_image_column(data),
+                       label_column=target, **kwargs)
+        elif data is not None and Path(str(data)).is_dir():
+            self.train(train_dir=data, **kwargs)
+        else:
+            from .io import read
+
+            df = read(data)
+            self.train(csv_file=data, img_column=image_column or _guess_image_column(df),
+                       label_column=target, **kwargs)
+        return self
+
+    def evaluate(self, data: Any = None, target: str | None = None,
+                 image_column: str | None = None, batch_size: int = 32) -> dict[str, Any]:
+        """Accuracy, F1 and a per-class report on a labelled folder / CSV / DataFrame.
+
+        With no data, evaluates on the validation split from training.
+        """
+        from sklearn.metrics import accuracy_score, classification_report, f1_score
+
+        if self.model is None:
+            raise ValueError("No model loaded.")
+        if data is None:
+            loader = getattr(self, "_val_loader", None)
+            if loader is None:
+                raise ValueError("Pass data= to evaluate.")
+        else:
+            if isinstance(data, pd.DataFrame) or not Path(str(data)).is_dir():
+                if isinstance(data, pd.DataFrame):
+                    df, base = data, None
+                else:
+                    from .io import read
+
+                    df, base = read(data), Path(data).resolve().parent
+                ds = ImageDataset(dataframe=df, img_column=image_column or _guess_image_column(df),
+                                  label_column=target, classes=self.classes, base_dir=base)
+            else:
+                ds = ImageDataset(img_dir=data, classes=self.classes)
+            ds.transform, ds.image_size = _eval_transform(self.input_size), self.input_size
+            loader = DataLoader(ds, batch_size=batch_size, shuffle=False)
+        self.model.eval()
+        ys, ps = [], []
+        with torch.no_grad():
+            for inputs, labels in loader:
+                out = self.model(inputs.to(self.device))
+                ps.extend(out.argmax(1).cpu().numpy().tolist())
+                ys.extend(labels.numpy().tolist())
+        if not ys:
+            raise ValueError("No labelled images found to evaluate.")
+        return {
+            "accuracy": float(accuracy_score(ys, ps)),
+            "f1": float(f1_score(ys, ps, average="weighted", zero_division=0)),
+            "n_samples": len(ys),
+            "report": classification_report(ys, ps, labels=list(range(len(self.classes))),
+                                            target_names=self.classes, zero_division=0),
+        }
+
+    def save(self, path: str | Path) -> Path:
+        """Save weights (``.pth``) plus a ``.json`` with classes and architecture."""
+        if self.model is None:
+            raise ValueError("Nothing to save.")
+        self.save_model(path)
+        return Path(path)
+
+    def input_schema(self) -> list[dict[str, Any]]:
+        return [{"name": "image", "type": "image"}]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "type": self.gurulearn_type,
+            "model": self.model_name,
+            "classes": list(self.classes),
+            "input_size": list(self.input_size),
+            "best_val_acc": self.history.best_val_acc if self.history else None,
+        }
 
     def _save_plots(self, history: TrainingHistory, val_loader: DataLoader, output_dir: Path) -> None:
         """Save training plots and confusion matrix."""
@@ -655,11 +905,34 @@ class ImageClassifier:
         
         print(f"Model saved to {save_path}")
 
-    def load(
+    @hybridmethod
+    def load(cls, model_path: str | Path, model: nn.Module | None = None,  # type: ignore[misc]
+             device: str | None = None) -> "ImageClassifier":
+        """``ImageClassifier.load(path)`` returns a ready-to-use classifier.
+
+        (On an instance, ``clf.load(path)`` keeps its old behaviour and
+        returns the ``nn.Module``.)
+        """
+        obj = cls(device=device)
+        obj._load_weights(model_path, model=model)
+        return obj
+
+    @load.instancemethod
+    def load(  # noqa: F811
+        self,
+        model_path: str | Path,
+        model_name: ModelName | None = None,
+        num_classes: int | None = None,
+        model: nn.Module | None = None,
+    ) -> nn.Module:
+        return self._load_weights(model_path, model_name, num_classes, model)
+
+    def _load_weights(
         self, 
         model_path: str | Path, 
         model_name: ModelName | None = None,
-        num_classes: int | None = None
+        num_classes: int | None = None,
+        model: nn.Module | None = None,
     ) -> nn.Module:
         """
         Load a trained model.
@@ -681,11 +954,24 @@ class ImageClassifier:
             self.classes = info["classes"]
             num_classes = len(self.classes)
             model_name = model_name or info.get("model_name")
+            if info.get("input_size"):
+                self.input_size = tuple(info["input_size"])
         elif num_classes is None:
             raise ValueError("num_classes required when metadata file is not available")
 
         state_dict = torch.load(model_path, map_location=self.device, weights_only=True)
 
+        if model is not None or model_name == "custom":
+            if model is None:
+                raise ValueError("This file holds a custom network: pass it with model=")
+            model.load_state_dict(state_dict)
+            self.model = model.to(self.device).eval()
+            self.model_name = "custom"
+            self.transform = _eval_transform(self.input_size)
+            print(f"Model loaded from {model_path}")
+            return self.model
+
+        saved_size = self.input_size
         if model_name is not None:
             candidates = [model_name]
         else:
@@ -704,6 +990,8 @@ class ImageClassifier:
                 last_error = e
                 continue
             self.model = model
+            if info_path.exists():
+                self.input_size = saved_size
             break
         else:
             raise RuntimeError(
@@ -717,10 +1005,10 @@ class ImageClassifier:
 
     def predict(
         self, 
-        image_path: str | Path | None = None,
-        image: Image.Image | None = None,
+        image_path: Any = None,
+        image: Image.Image | np.ndarray | None = None,
         top_k: int = 1
-    ) -> PredictionResult:
+    ) -> PredictionResult | list[PredictionResult]:
         """
         Predict class for an image.
         
@@ -737,6 +1025,15 @@ class ImageClassifier:
         
         if image_path is None and image is None:
             raise ValueError("Either image_path or image must be provided")
+        if isinstance(image_path, (list, tuple)):
+            return [self.predict(p, top_k=top_k) for p in image_path]
+        if isinstance(image_path, (Image.Image, np.ndarray)):
+            image, image_path = image_path, None
+        if isinstance(image, np.ndarray):
+            arr = image
+            if arr.dtype != np.uint8:
+                arr = np.clip(arr * (255 if arr.max() <= 1.0 else 1), 0, 255).astype(np.uint8)
+            image = Image.fromarray(arr)
         
         if image_path is not None:
             image = Image.open(image_path)
@@ -797,3 +1094,14 @@ class ImageClassifier:
             kwargs["dynamo"] = False
         torch.onnx.export(self.model, dummy_input, str(save_path), **kwargs)
         print(f"ONNX model exported to {save_path}")
+
+
+def _guess_image_column(df: pd.DataFrame) -> str:
+    """Find the column that holds image file paths."""
+    from .io import IMAGE_EXTENSIONS
+
+    for col in df.columns:
+        values = df[col].dropna().astype(str).head(50)
+        if len(values) and values.str.lower().str.endswith(tuple(IMAGE_EXTENSIONS)).mean() > 0.5:
+            return col
+    raise ValueError("Could not find the image path column; pass image_column=")
