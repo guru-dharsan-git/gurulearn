@@ -1,5 +1,25 @@
 # Changelog
 
+## 6.2.0 — AMD GPUs and the Data Doctor
+
+Nothing is removed or renamed: code written for 6.0 and 6.1 keeps working.
+
+### AMD ROCm (and every other GPU)
+- New `gurulearn.device` module used by `ImageClassifier`, the OCR trainer and `OCRInference`: picks NVIDIA CUDA, **AMD ROCm**, Apple MPS, Intel XPU or CPU automatically.
+- `device=` accepts `"auto"`, `"rocm"`, `"amd"`, `"hip"`, `"gpu"`, `"nvidia"`, `"cuda:1"`, `"mps"`, `"cpu"`; the `GURULEARN_DEVICE` environment variable overrides the choice everywhere.
+- Mixed precision and pinned memory now also switch on for AMD GPUs; training logs name the GPU and the stack (e.g. `cuda (AMD ROCm 6.4, Radeon RX 7900 XTX)`).
+- `gl.gpu_info()` reports the PyTorch and TensorFlow backends, GPUs, memory and architecture, with install hints for ROCm (`tensorflow-rocm`, `HSA_OVERRIDE_GFX_VERSION`).
+- `OCRTrainer.train(device=...)`; the OCR trainer stays on CPU on Apple MPS unless asked (CTC loss support there is incomplete).
+- The audio model logs whether TensorFlow sees a CUDA or ROCm GPU.
+
+### Data Doctor: `gl.check(data, target=...)`
+- Finds target leakage, train/test overlap, distribution shift, unseen categories, ID / constant / empty / redundant columns, numbers and dates stored as text, placeholder strings and sentinel numbers, inconsistent category spellings, duplicates, conflicting labels, rare classes, imbalance and skewed targets.
+- Returns a `DataCheckup` with a 0–100 health score, plain-language advice, `.fix()` (safe automatic repairs), `.report()` (HTML), `.to_frame()` and notebook display.
+- Needs only the core dependencies.
+
+### Other
+- `card_transactions` sample data: not every fraud is far from home any more (it was unrealistically perfect).
+
 ## 6.1.0 — usable in every field
 
 Nothing is removed or renamed: code written for 6.0 keeps working.

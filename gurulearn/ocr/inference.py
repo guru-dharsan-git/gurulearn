@@ -91,7 +91,7 @@ class OCRPredictor:
         """
         Args:
             model_path: Path to a ``.guruocr`` file.
-            device: ``"cuda"`` or ``"cpu"``.  Auto-detected if *None*.
+            device: ``"cuda"``, ``"rocm"``/``"amd"``, ``"mps"``, ``"cpu"`` ... Auto-detected if *None*.
         """
         import torch
 
@@ -105,10 +105,8 @@ class OCRPredictor:
         self.img_w = self.meta["img_w"]
         self.id2char = {i: n for i, n in enumerate(self.class_names)}
 
-        if device is None:
-            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        else:
-            self.device = torch.device(device)
+        from ..device import get_device
+        self.device = get_device(device)  # CUDA, ROCm ("rocm"/"amd"), MPS, XPU or CPU
 
         # Rebuild model from metadata
         num_classes_ctc = self.num_tokens + 1  # +1 for CTC blank

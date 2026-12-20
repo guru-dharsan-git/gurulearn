@@ -122,7 +122,8 @@ def _fraud(n, rng):
     fraud = rng.rand(n) < 0.01
     amount[fraud] = (amount[fraud] * rng.uniform(5, 30, fraud.sum())).round(2)
     hour[fraud] = rng.choice([0, 1, 2, 3, 4], fraud.sum())
-    distance[fraud] = rng.uniform(200, 3000, fraud.sum()).round(1)
+    far = fraud & (rng.rand(n) < 0.8)  # most, but not all, frauds happen far from home
+    distance[far] = rng.uniform(40, 3000, far.sum()).round(1)
     merchant[fraud] = rng.choice(["online", "electronics", "travel"], fraud.sum())
     return pd.DataFrame(dict(amount=amount, hour=hour, merchant=merchant,
                              km_from_home=distance, is_fraud=fraud.astype(int)))

@@ -34,6 +34,7 @@ from torchvision.models import (
 
 
 from .base import GuruModel, hybridmethod
+from .device import get_device, device_label, is_gpu
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -237,9 +238,8 @@ class ImageClassifier(GuruModel):
 
     def __init__(self, device: str | None = None):
         self.history: TrainingHistory | None = None
-        self.device = torch.device(
-            device if device else ("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        # "auto"/None picks NVIDIA CUDA, AMD ROCm, Apple MPS, Intel XPU or CPU
+        self.device = get_device(device)
         self.classes: list[str] = []
         self.model: nn.Module | None = None
         self.input_size = (224, 224)
@@ -469,7 +469,7 @@ class ImageClassifier(GuruModel):
             optimizer.zero_grad()
 
             # Mixed precision training
-            if scaler is not None and self.device.type == "cuda":
+            if scaler is not None and is_gpu(self.device):
                 with torch.autocast(device_type="cuda"):
                     outputs = model(inputs)
                     loss = criterion(outputs, labels)
@@ -645,13 +645,13 @@ class ImageClassifier(GuruModel):
         val_dataset = Subset(val_base, val_idx)
 
         num_workers = self._get_optimal_workers()
-        pin = self.device.type == "cuda"
+        pin = is_gpu(self.device)
         train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
                                   num_workers=num_workers, pin_memory=pin)
         val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
                                 num_workers=num_workers, pin_memory=pin)
 
-        print(f"Device: {self.device}")
+        print(f"Device: {device_label(self.device)}")
         print(f"Training samples: {len(train_dataset)}")
         print(f"Validation samples: {len(val_dataset)}")
         print(f"Classes ({len(self.classes)}): {self.classes}")
@@ -688,7 +688,7 @@ class ImageClassifier(GuruModel):
         scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3)
         
         # Mixed precision scaler
-        scaler = _make_grad_scaler() if use_amp and self.device.type == "cuda" else None
+        scaler = _make_grad_scaler() if use_amp and is_gpu(self.device) else None
 
         # Training loop
         history = TrainingHistory()
