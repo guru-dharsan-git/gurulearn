@@ -29,6 +29,11 @@ Models (all share fit / predict / evaluate / save / load):
 Data Doctor:
     - check(data, target=...): find leakage, ID columns, typos, drift ... and .fix() them
 
+Document intelligence:
+    - extract(files, fields=[...] or template=...): invoices, GST bills, receipts, bank
+      statements, resumes, IDs, forms; digital or scanned; local OCR + local LLM; to Excel/JSON
+    - DocumentAgent: the same with settings, plus .ask(doc, question)
+
 Hardware: gpu_info(), get_device() - NVIDIA CUDA, AMD ROCm, Apple MPS, Intel XPU or CPU
 
 Helpers: read, load_documents, load, auto, datasets, make_report, export_app, serve
@@ -36,7 +41,7 @@ Helpers: read, load_documents, load, auto, datasets, make_report, export_app, se
 
 from __future__ import annotations
 
-__version__ = "6.2.0"  # keep in sync with pyproject.toml
+__version__ = "6.3.0"  # keep in sync with pyproject.toml
 __author__ = "Guru Dharsan T"
 __email__ = "gurudharsan123@gmail.com"
 
@@ -78,12 +83,16 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "get_device": (".device", "get_device"),
     "check": (".doctor", "check"),
     "DataDoctor": (".doctor", "DataDoctor"),
+    "extract": (".docai", "extract"),
+    "DocumentAgent": (".docai", "DocumentAgent"),
+    "read_document": (".docai", "read_document"),
 }
 
 # Submodule lazy imports
 _LAZY_SUBMODULES: dict[str, str] = {
     "ocr": "gurulearn.ocr",
     "datasets": "gurulearn.datasets",
+    "docai": "gurulearn.docai",
 }
 
 __all__ = [
@@ -108,6 +117,10 @@ __all__ = [
     "get_device",
     "check",
     "DataDoctor",
+    "extract",
+    "DocumentAgent",
+    "read_document",
+    "docai",
     "datasets",
     "ocr",
     "check_dependencies",

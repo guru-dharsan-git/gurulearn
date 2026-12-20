@@ -24,5 +24,6 @@ Every example runs offline in seconds with the built-in sample data
 | Any | [documents_question_answering.py](documents_question_answering.py) | Chat with PDFs / Word files (local or hosted LLM) |
 | Any | [images_any_domain.py](images_any_domain.py) | Image classification from folders |
 | Any | [image_enhancement.py](image_enhancement.py) | Image clean-up presets |
+| Business / finance | [document_extraction.py](document_extraction.py) | Invoices, receipts, bank statements, resumes (scans) -> Excel |
 
 Notebooks for Google Colab are in [`notebooks/`](../notebooks).

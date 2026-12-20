@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gurulearn"
-version = "6.2.0"
-description = "Machine learning for every field in a few lines: AutoML for tables, text classification, forecasting, anomaly detection, images, audio and chat-with-your-documents, with explanations, reports and one-command web apps"
+version = "6.3.0"
+description = "Machine learning for every field in a few lines: document extraction from invoices, receipts and scans (local OCR + local LLM), AutoML for tables, text classification, forecasting, anomaly detection, images, audio and chat-with-your-documents, with explanations, reports and one-command web apps"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
@@ -17,7 +17,7 @@ keywords = [
     "audio-processing", "nlp", "ai", "image-classification",
     "medical-imaging", "chatbot", "rag", "ocr", "ctc", "automl", "forecasting",
     "time-series", "anomaly-detection", "fraud-detection", "text-classification",
-    "explainable-ai", "data-quality", "data-validation", "data-leakage", "rocm", "amd", "gpu", "shap", "gradio", "no-code", "healthcare", "finance", "education"
+    "explainable-ai", "document-ai", "document-extraction", "invoice-extraction", "idp", "receipt-ocr", "gst", "data-quality", "data-validation", "data-leakage", "rocm", "amd", "gpu", "shap", "gradio", "no-code", "healthcare", "finance", "education"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -91,6 +91,18 @@ docs = [
     "python-docx>=1.0",
 ]
 
+# Document intelligence: gl.extract / DocumentAgent (scans, photos, PDFs -> Excel/JSON)
+# The local LLM is optional and runs in Ollama: ollama pull qwen3:4b-instruct-2507-q4_K_M
+extract = [
+    "rapidocr>=3.0",
+    "onnxruntime>=1.16",
+    "pdfplumber>=0.10",
+    "pypdfium2>=4.0",
+    "openpyxl>=3.1",
+    "python-docx>=1.0",
+    "python-dateutil>=2.8",
+]
+
 # Excel, Parquet and SQL databases for gl.read
 data = [
     "openpyxl>=3.1",
@@ -142,8 +154,11 @@ dev = [
 
 # All dependencies (except GPU)
 full = [
-    "gurulearn[vision,audio,medical,agent,ml-extra,ocr,docs,data,app,explain]",
+    "gurulearn[vision,audio,medical,agent,ml-extra,ocr,docs,data,app,explain,extract]",
 ]
+
+[project.scripts]
+gurulearn = "gurulearn.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/guru-dharsan-git/gurulearn"

@@ -53,6 +53,13 @@ OPTIONAL_DEPENDENCIES = {
                              "pip": "langchain-ollama"},
         "faiss-cpu": {"import": "faiss", "min_version": "1.9.0", "pip": "faiss-cpu"},
     },
+    "extract": {
+        "rapidocr": {"import": "rapidocr", "min_version": "3.0.0", "pip": "rapidocr"},
+        "onnxruntime": {"import": "onnxruntime", "min_version": "1.16.0", "pip": "onnxruntime"},
+        "pdfplumber": {"import": "pdfplumber", "min_version": "0.10.0", "pip": "pdfplumber"},
+        "pypdfium2": {"import": "pypdfium2", "min_version": "4.0.0", "pip": "pypdfium2"},
+        "openpyxl": {"import": "openpyxl", "min_version": "3.1.0", "pip": "openpyxl"},
+    },
     "docs": {
         "pypdf": {"import": "pypdf", "min_version": "4.0.0", "pip": "pypdf"},
         "python-docx": {"import": "docx", "min_version": "1.0.0", "pip": "python-docx"},
