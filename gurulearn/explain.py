@@ -75,7 +75,9 @@ def explain_tabular(model, data: Any = None, target: str | None = None, method: 
             scoring = None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        result = permutation_importance(model.model, X, y, n_repeats=n_repeats,
+        # On the held-out rows, use the model that has not seen them
+        measured = getattr(model, "_measured_model", None) if data is None else None
+        result = permutation_importance(measured or model.model, X, y, n_repeats=n_repeats,
                                         random_state=0, scoring=scoring)
     df = pd.DataFrame({
         "feature": list(X.columns),

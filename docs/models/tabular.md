@@ -12,6 +12,7 @@ model = gl.MLModelAnalysis(
     auto_clean=True,             # drop ID-like and empty columns, read "1,200" as a number
     check_leakage=True,          # warn when one column gives away the target
     blend=True,                  # also try the average of the three best models
+    refit=True,                  # after measuring, train once more on all rows
     cv=5, random_state=42, verbose=True,
 ).fit(data, target="y", test_size=0.2, drop_columns=["id"])
 ```
@@ -25,7 +26,8 @@ Results: `model.result.metrics`, `model.model_scores`, `model.evaluate()`, `mode
 1. 20% of the rows are set aside for `evaluate()` (`test_size=`).
 2. With up to 4,000 training rows, every candidate is cross-validated. With more, candidates are first compared on a sample of 2,000 rows, and the best four are cross-validated on up to 20,000.
 3. SVM and MLP are skipped above 4,000 training rows, and k-NN and classic gradient boosting above 10,000, because their training time grows too fast. Name them in `models=` to use them anyway.
-4. The winner is trained on all training rows.
+4. The winner is trained on the other 80% and measured on the rows set aside. That is the result `evaluate()` reports.
+5. The same model is then trained once more on all rows, so that the model you use has seen all your data (`refit=False` skips this).
 
 `model.model_scores` has the scores of the full comparison and `model.screening_scores` those of the sample. The choice is repeatable for the same `random_state`, except when `time_budget` cuts it short on a slow computer.
 

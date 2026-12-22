@@ -259,6 +259,9 @@ class MLModelAnalysis(GuruModel):
             text (``"1,200"``) as numbers. What was done is in ``cleaning_``.
         check_leakage: Warn (``DataLeakageWarning``) when a single column
             predicts the target almost perfectly.
+        refit: After measuring the model on held-out rows, train it once more
+            on all rows, so that the model you use has seen all your data.
+            ``evaluate()`` keeps reporting the held-out result.
         blend: Also try the average of the three best models, and use it when
             it scores higher (skipped with ``class_weight`` or ``models``).
         random_state: Seed for splits and models.
@@ -292,6 +295,7 @@ class MLModelAnalysis(GuruModel):
         auto_clean: bool = True,
         check_leakage: bool = True,
         blend: bool = True,
+        refit: bool = True,
     ):
         if task_type not in ("auto", "regression", "classification"):
             raise ValueError("task_type must be 'auto', 'regression' or 'classification'")
@@ -308,6 +312,8 @@ class MLModelAnalysis(GuruModel):
         self.auto_clean = auto_clean
         self.check_leakage = check_leakage
         self.blend = blend
+        self.refit = refit
+        self._measured_model: Pipeline | None = None  # fitted without the held-out rows
         self.cleaning_: list[str] = []
         self.leaky_columns_: list[str] = []
         self.screening_scores: dict[str, float] = {}
@@ -829,6 +835,8 @@ class MLModelAnalysis(GuruModel):
         metric_name = self.metric if isinstance(self.metric, str) else (
             "custom" if self.metric is not None else ("r2" if task_type == "regression" else "accuracy"))
 
+        seconds: dict[str, float] = {}
+
         def compare(names: list[str], X, y, cv: int) -> dict[str, float]:
             scores: dict[str, float] = {}
             for name in names:
@@ -836,7 +844,9 @@ class MLModelAnalysis(GuruModel):
                     self._log(f"  time budget of {self.time_budget:g}s reached, "
                               f"not tried: {', '.join(n for n in names if n not in scores)}")
                     break
+                began = time.monotonic()
                 scores[name] = self._evaluate_model(models[name], X, y, task_type, cv)
+                seconds[name] = time.monotonic() - began
                 self._log(f"  {name}: {scores[name]:.4f}")
             return scores
 
@@ -855,7 +865,8 @@ class MLModelAnalysis(GuruModel):
         # Averaging the best few models is often a little better than any of them
         top = [n for n in sorted(self.model_scores, key=self.model_scores.get, reverse=True)
                if np.isfinite(self.model_scores[n])][:3]
-        in_time = self.time_budget is None or time.monotonic() - start < self.time_budget / 2
+        cost = sum(seconds[n] for n in top)  # a blend trains its three members
+        in_time = self.time_budget is None or time.monotonic() - start + cost <= self.time_budget
         if self.blend and not self._own_models and self.class_weight is None and len(top) == 3 and in_time:
             members = [(n, self._prepare_estimator(models[n], task_type)) for n in top]
             models["blend"] = (VotingRegressor(members) if task_type == "regression"
@@ -980,12 +991,14 @@ class MLModelAnalysis(GuruModel):
             ("preprocessor", self.preprocessor),
             ("model", selected_model)
         ])
-        weights = (self._sample_weight(y_train_orig, selected_model)
-                   if detected_type == "classification" else None)
-        if weights is not None:
-            self.model.fit(X_train_orig, y_train_orig, model__sample_weight=weights)
-        else:
-            self.model.fit(X_train_orig, y_train_orig)
+
+        def fit_pipeline(X_fit, y_fit) -> None:
+            weights = (self._sample_weight(y_fit, selected_model)
+                       if detected_type == "classification" else None)
+            params = {} if weights is None else {"model__sample_weight": weights}
+            self.model.fit(X_fit, y_fit, **params)
+
+        fit_pipeline(X_train_orig, y_train_orig)
         self.feature_names = self._get_feature_names(self.preprocessor, X_train_orig)
         self._holdout = (X_test_orig, y_test_orig)
         self._schema = self._build_schema(X)
@@ -1008,6 +1021,14 @@ class MLModelAnalysis(GuruModel):
             except Exception:
                 pass
         
+        # The score is known, so the model people use may now learn from every row
+        self._measured_model = self.model
+        if self.refit:
+            self.model = clone(self.model)
+            fit_pipeline(X, y)
+            self.preprocessor = self.model.named_steps["preprocessor"]
+            self.feature_names = self._get_feature_names(self.preprocessor, X)
+
         # Print metrics
         if self.verbose:
             print(f"\n{'=' * 40}")
@@ -1066,7 +1087,7 @@ class MLModelAnalysis(GuruModel):
             if self._holdout is None:
                 raise ValueError("Pass data= with the target column to evaluate.")
             X, y = self._holdout
-            pred = self.model.predict(X)
+            pred = (self._measured_model or self.model).predict(X)
         else:
             from .io import read
 

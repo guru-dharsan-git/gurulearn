@@ -10,6 +10,7 @@
 - **Finishes on larger tables.** On the Telco churn, adult income and California housing tables, training did not finish within 110 seconds. It now takes about 16 to 30 seconds. Candidates are screened on a sample and only the best go through the full comparison. `time_budget=` (60 seconds by default) stops the comparison early.
 - **Cleans columns by itself:** drops ID-like and empty columns and reads numbers stored as text (`"1,200"`), in training and in `predict`. What it did is in `model.cleaning_`. Turn it off with `auto_clean=False`.
 - **Counts are numbers.** Whole-number targets with more than 20 distinct values (age, rooms, rings) are always regression. They used to become classification on tables with many rows.
+- **The final model learns from all your rows.** The held-out 20% is used to measure it first, and `evaluate()` still reports that honest result. Before, those rows were never learned from. `refit=False` keeps the old behaviour.
 - New built-in models `hist_gradient_boosting` and `extra_trees`, and a `blend` of the three best models that is used when it scores higher (`blend=False` turns it off).
 - Columns with more than 50 distinct values keep the 50 most common ones and group the rest.
 

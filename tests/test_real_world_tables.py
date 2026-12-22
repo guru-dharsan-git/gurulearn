@@ -105,3 +105,16 @@ def test_blend_and_time_budget():
     assert "blend" in m.model_scores and len(m.model_scores) == 4
     hurry = gl.MLModelAnalysis(verbose=False, cv=2, time_budget=0).fit(df, target="y")
     assert len(hurry.model_scores) == 1 and hurry.is_fitted
+
+
+def test_refit_uses_all_rows_but_reports_the_held_out_score():
+    rng = np.random.RandomState(0)
+    df = pd.DataFrame({"a": rng.normal(size=200), "b": rng.normal(size=200)})
+    df["y"] = rng.randint(0, 2, 200)  # pure noise: a tree memorises what it has seen
+    m = fast().fit(df, target="y")
+    assert m.evaluate(df)["accuracy"] == 1.0       # every row was learned in the end
+    assert m.evaluate()["accuracy"] < 0.75         # and the reported score is still honest
+    assert m.evaluate()["accuracy"] == m.result.metrics.test_accuracy
+    assert fast(refit=False).fit(df, target="y").evaluate(df)["accuracy"] < 1.0
+    # nothing drives noise: importance is measured on rows the model has not seen
+    assert m.explain(method="permutation")["importance"].abs().max() < 0.2
