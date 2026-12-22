@@ -133,7 +133,14 @@ gurulearn predict model.joblib new_sales.csv -o predictions.csv
 
 ## How accurate is it?
 
-See the [benchmarks](https://github.com/guru-dharsan-git/gurulearn/blob/main/docs/benchmarks.md).
+On 12 public tables with 30 seconds per training, `gl.auto` is about as accurate as two well-known AutoML libraries:
+
+| | gurulearn | FLAML | AutoGluon | Random forest |
+|---|---|---|---|---|
+| Mean score (accuracy or R²) | 0.845 | 0.842 | 0.843 | 0.834 |
+| Mean training time | 21 s | 31 s | 14 s | 3 s |
+
+The first three are too close to call. The [full table, method and limits](https://github.com/guru-dharsan-git/gurulearn/blob/main/docs/benchmarks.md) are in the docs, with a script to run it yourself.
 
 ## Install what you need
 

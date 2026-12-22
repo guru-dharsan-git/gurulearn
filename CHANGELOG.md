@@ -7,7 +7,7 @@
 
 ### `gl.auto` and `MLModelAnalysis` on real tables
 - **Warns when a column gives away the answer.** The public Titanic table used to score 100% without a word, because its `alive` column repeats `survived`. You now get a `gl.DataLeakageWarning`, and the columns are in `model.leaky_columns_` and `model.summary()`.
-- **Finishes on larger tables.** On the Telco churn, adult income and California housing tables, training did not finish within 110 seconds. It now takes about 16 to 30 seconds. Candidates are screened on a sample and only the best go through the full comparison. `time_budget=` (60 seconds by default) stops the comparison early.
+- **Finishes on larger tables.** With two CPU cores, training on the Telco churn and adult income tables had not finished after 250 seconds, and California housing took 129. They now take 23, 31 and 30 seconds. Candidates are screened on a sample and only the best go through the full comparison. `time_budget=` (60 seconds by default) stops the comparison early.
 - **Cleans columns by itself:** drops ID-like and empty columns and reads numbers stored as text (`"1,200"`), in training and in `predict`. What it did is in `model.cleaning_`. Turn it off with `auto_clean=False`.
 - **Counts are numbers.** Whole-number targets with more than 20 distinct values (age, rooms, rings) are always regression. They used to become classification on tables with many rows.
 - **The final model learns from all your rows.** The held-out 20% is used to measure it first, and `evaluate()` still reports that honest result. Before, those rows were never learned from. `refit=False` keeps the old behaviour.
