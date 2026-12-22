@@ -41,6 +41,18 @@ jobs:
           uv pip install --system pytest
       - run: python -m pytest -q
 
+  images:
+    name: Images and OCR (PyTorch, CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e ".[vision,ocr]" pytest
+      - run: python -m pytest -q tests/test_image_classification.py tests/test_ocr.py tests/test_ctscan.py
+
   lint:
     runs-on: ubuntu-latest
     steps:
