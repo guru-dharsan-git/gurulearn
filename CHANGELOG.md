@@ -28,7 +28,7 @@
 - Reproducible benchmarks in `benchmarks/`.
 
 ### Upgrading from 6.x
-- Python 3.10 or newer is needed.
+- Python 3.10 and NumPy 1.24.1 or newer are needed (forecast plots fail with NumPy 1.24.0).
 - Models saved with 6.x still load.
 - If you train on whole-number class codes with more than 20 classes, pass `task_type="classification"`.
 - Scores and the chosen model can differ from 6.x because more models are compared. For the old behaviour, name the models: `MLModelAnalysis(models=["random_forest", ...], auto_clean=False)`.
