@@ -215,11 +215,10 @@ def split_datasets(
         _ensure_split_dirs(bucket_roots[bucket])
 
     # Attempt to copy class names from first usable source
-    nc, names = 0, []
+    names = []
     for sd in source_dirs:
         try:
             names = load_class_names(sd / "data.yaml")
-            nc = len(names)
             break
         except (FileNotFoundError, ValueError):
             pass

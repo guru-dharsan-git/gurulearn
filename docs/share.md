@@ -13,7 +13,7 @@ detector.explain(df)           # which columns make each flagged row unusual
 
 ## Web app and API
 ```python
-model.serve()                        # Gradio UI   (pip install gurulearn[app])
+model.serve()                        # Gradio UI   (pip install "gurulearn[app]")
 model.serve("fastapi", port=8000)    # JSON API: GET / (info), POST /predict
 model.export_app("my_app/")          # folder with app.py, model, requirements.txt, Dockerfile
 ```

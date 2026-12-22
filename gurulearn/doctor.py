@@ -39,7 +39,14 @@ _PLACEHOLDERS = {"?", "??", "-", "--", "na", "n/a", "nan", "null", "nil", "missi
                  "#n/a", "#na", "", "undefined", "not available"}
 # ("none" is left out on purpose: it is often a real category, e.g. symptoms = none)
 _SENTINELS = (-999, -9999, -99999, 999, 9999, 99999, 999999)
-_ID_NAME = re.compile(r"(^|[_\s\-.])(id|uuid|guid|key|index|idx|row|record)([_\s\-.]|$)|id$|^id", re.I)
+_ID_NAME = re.compile(
+    r"(^|[_\s\-.])(id|uuid|guid|key|index|idx|row|record)([_\s\-.]|$)|^unnamed: \d+$", re.I)
+_ID_CAMEL = re.compile(r"[a-z]I[Dd]$")   # customerID, orderId (but not "paid")
+
+
+def is_id_name(name: Any) -> bool:
+    """True for column names such as ``id``, ``patient_id`` or ``customerID``."""
+    return bool(_ID_NAME.search(str(name)) or _ID_CAMEL.search(str(name)))
 
 
 @dataclass
@@ -63,6 +70,10 @@ class Issue:
 
 
 # --------------------------------------------------------------------- helpers
+def _score(issues: list[Issue]) -> int:
+    return int(max(0, 100 - sum(_PENALTY[i.severity] for i in issues)))
+
+
 def _is_text(s: pd.Series) -> bool:
     return not (pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s)
                 or pd.api.types.is_datetime64_any_dtype(s)
@@ -87,7 +98,7 @@ def _infer_task(y: pd.Series) -> str:
     n = y.nunique()
     if pd.api.types.is_integer_dtype(y) or (pd.api.types.is_float_dtype(y) and
                                              np.allclose(y, np.round(y))):
-        return "classification" if n <= max(2, min(20, len(y) // 20 or 2)) else "regression"
+        return "classification" if n <= 10 or (n <= 20 and n / len(y) < 0.05) else "regression"
     return "regression"
 
 
@@ -150,6 +161,14 @@ def _single_feature_power(x: pd.Series, y: pd.Series, task: str, seed: int) -> f
 
 
 # --------------------------------------------------------------------- result
+class DataCheckError(ValueError):
+    """Raised by :meth:`DataCheckup.raise_if_bad`. The checkup is in ``.checkup``."""
+
+    def __init__(self, message: str, checkup: "DataCheckup"):
+        super().__init__(message)
+        self.checkup = checkup
+
+
 class DataCheckup:
     """Result of :func:`check`: a list of :class:`Issue` plus helpers."""
 
@@ -168,7 +187,7 @@ class DataCheckup:
     @property
     def score(self) -> int:
         """Data health from 0 (unusable) to 100 (no problems found)."""
-        return int(max(0, 100 - sum(_PENALTY[i.severity] for i in self.issues)))
+        return _score(self.issues)
 
     @property
     def grade(self) -> str:
@@ -179,6 +198,40 @@ class DataCheckup:
     def ok(self) -> bool:
         """True when nothing critical was found."""
         return not any(i.severity == "critical" for i in self.issues)
+
+    def failures(self, fail_on: str = "critical", min_score: int | None = None,
+                 ignore: Any = ()) -> list[str]:
+        """Why this data should not pass, as messages. Empty when it is fine.
+
+        Args:
+            fail_on: ``"critical"``, ``"warning"`` (also fails on critical),
+                ``"info"`` (anything) or ``"never"`` (only ``min_score`` counts).
+            min_score: also fail when the health score is below this.
+            ignore: check names to accept, e.g. ``["id_column"]``.
+        """
+        if fail_on not in (*SEVERITIES, "never"):
+            raise ValueError(f"fail_on must be one of {(*SEVERITIES, 'never')}")
+        ignore = set(ignore)
+        levels = () if fail_on == "never" else SEVERITIES[: SEVERITIES.index(fail_on) + 1]
+        kept = [i for i in self.issues if i.check not in ignore]
+        out = [f"{i.check}: {i.message}" + (f" [{', '.join(i.columns[:6])}]" if i.columns else "")
+               for i in kept if i.severity in levels]
+        if min_score is not None:
+            score = _score(kept)
+            if score < min_score:
+                out.append(f"min_score: health score {score} is below {min_score}")
+        return out
+
+    def raise_if_bad(self, fail_on: str = "critical", min_score: int | None = None,
+                     ignore: Any = ()) -> "DataCheckup":
+        """Raise :class:`DataCheckError` when the data has problems (for tests and pipelines).
+
+            >>> gl.check(df, target="churn").raise_if_bad(min_score=70)
+        """
+        problems = self.failures(fail_on, min_score, ignore)
+        if problems:
+            raise DataCheckError("Data check failed:\n" + "\n".join(f"  - {p}" for p in problems), self)
+        return self
 
     def by_severity(self, severity: str) -> list[Issue]:
         return [i for i in self.issues if i.severity == severity]
@@ -499,7 +552,7 @@ class DataDoctor:
                     sent_vals[c] = list(hits)
             is_int = pd.api.types.is_integer_dtype(s)
             if (uniq >= 0.98 * n and n >= 20 and (is_int or _is_text(s))) or \
-                    (uniq == n and _ID_NAME.search(str(c))):
+                    (uniq == n and is_id_name(c)):
                 avg_len = nn.astype(str).str.len().mean() if _is_text(s) else 0
                 spaces = nn.astype(str).str.contains(" ").mean() if _is_text(s) else 0
                 head = nn.head(2000)
@@ -508,7 +561,7 @@ class DataDoctor:
                     pass  # numbers or dates stored as text: handled below
                 elif _is_text(s) and avg_len > 25 and spaces > 0.5:
                     free_text.append(c)
-                elif _ID_NAME.search(str(c)) or _is_text(s) or \
+                elif is_id_name(c) or _is_text(s) or \
                         (is_int and nn.is_monotonic_increasing or
                          (is_int and nn.max() - nn.min() + 1 == len(nn))):
                     self._add("warning", "id_column",
@@ -752,6 +805,23 @@ class DataDoctor:
                       f"{len(unseen)} column(s) have categories in the test data never seen in training.",
                       "Collect training examples for them, or group rare values into 'other'.",
                       list(unseen), share=unseen)
+
+
+def find_leaks(X: pd.DataFrame, y: Any, task: str, seed: int = 42) -> list[str]:
+    """Columns of ``X`` that give away ``y`` on their own (used by ``gl.auto``)."""
+    doctor = DataDoctor(sample_size=5_000, random_state=seed)
+    target = "__target__"
+    frame = X.reset_index(drop=True)
+    frame.columns = [str(c) for c in frame.columns]
+    frame = frame.assign(**{target: np.asarray(y)})
+    doctor._issues, doctor._df, doctor._target, doctor._task = [], frame, target, task
+    doctor._features = [c for c in frame.columns if c != target]
+    try:
+        doctor._check_leakage()
+    except Exception:  # advice must never stop training
+        return []
+    by_name = {str(c): c for c in X.columns}
+    return [by_name[c] for i in doctor._issues if i.check == "target_leakage" for c in i.columns]
 
 
 def check(data: Any, target: str | None = None, *, test: Any = None, task: str | None = None,

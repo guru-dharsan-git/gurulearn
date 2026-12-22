@@ -4,7 +4,7 @@
 
 ```bash
 pip install gurulearn            # tables, text, forecasting, anomalies
-pip install gurulearn[full]      # everything (images, audio, documents, apps ...)
+pip install "gurulearn[full]"      # everything (images, audio, documents, apps ...)
 ```
 
 ## Your first model in five lines

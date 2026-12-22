@@ -1,0 +1,99 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}, ${{ matrix.deps }} dependencies
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        deps: [newest]
+        include:
+          - {os: windows-latest, python: "3.12", deps: newest}
+          - {os: macos-latest, python: "3.12", deps: newest}
+          - {os: ubuntu-latest, python: "3.10", deps: oldest}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install with the newest dependencies
+        if: matrix.deps == 'newest'
+        run: python -m pip install -e ".[data,docs,extract,medical,mcp]" pytest
+      - name: Install with the oldest supported dependencies
+        if: matrix.deps == 'oldest'
+        run: |
+          python -m pip install uv
+          uv pip install --system --resolution lowest-direct -e .
+          uv pip install --system pytest
+      - run: python -m pytest -q
+
+  images:
+    name: Images and OCR (PyTorch, CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e ".[vision,ocr]" pytest
+      - run: python -m pytest -q tests/test_image_classification.py tests/test_ocr.py tests/test_ctscan.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ruff build twine
+      - name: Undefined names, syntax errors and other real mistakes
+        run: ruff check --select E9,F gurulearn tests benchmarks
+      - name: The package builds and its metadata is valid
+        run: python -m build && twine check --strict dist/*
+
+  data-check-action:
+    name: The data check action itself
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make one clean and one broken table
+        run: |
+          python - <<'EOF'
+          import random
+          random.seed(0)
+          rows = [(random.gauss(50, 9), random.gauss(0, 1), random.randint(0, 1)) for _ in range(400)]
+          with open("good.csv", "w") as good, open("bad.csv", "w") as bad:
+              good.write("age,score,label\n")
+              bad.write("age,score,answer,label\n")
+              for a, s, y in rows:
+                  good.write(f"{a:.2f},{s:.3f},{y}\n")
+                  bad.write(f"{a:.2f},{s:.3f},{'yes' if y else 'no'},{y}\n")
+          EOF
+      - uses: ./
+        with:
+          files: good.csv
+          target: label
+      - id: bad
+        uses: ./
+        continue-on-error: true
+        with:
+          files: bad.csv
+          target: label
+      - name: The broken table must be rejected
+        if: steps.bad.outcome != 'failure'
+        run: exit 1

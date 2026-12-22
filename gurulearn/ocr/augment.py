@@ -16,12 +16,12 @@ import shutil
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from .data import load_class_names, IMAGE_SUFFIXES, SPLITS
+from .data import load_class_names, IMAGE_SUFFIXES
 
 # -- Defaults ---------------------------------------------------------------
 _OUTPUT_W, _OUTPUT_H = 512, 64

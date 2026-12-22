@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: If you use gurulearn in your work, please cite it.
+title: gurulearn
+type: software
+authors:
+  - family-names: T
+    given-names: Guru Dharsan
+repository-code: https://github.com/guru-dharsan-git/gurulearn
+license: MIT
+version: 7.0.0

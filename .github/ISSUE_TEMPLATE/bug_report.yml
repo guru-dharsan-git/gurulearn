@@ -1,0 +1,20 @@
+name: Something doesn't work
+description: Report an error or a wrong result
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Include the full error message. If a result is wrong, say what you expected.
+    validations: {required: true}
+  - type: textarea
+    attributes:
+      label: Code that shows it
+      description: The shortest example you can. `gurulearn.datasets` has sample data you can use.
+      render: python
+    validations: {required: true}
+  - type: textarea
+    attributes:
+      label: Versions
+      description: "Output of: python -c \"import gurulearn, sys, platform; print(gurulearn.__version__, sys.version, platform.platform())\""
+    validations: {required: true}

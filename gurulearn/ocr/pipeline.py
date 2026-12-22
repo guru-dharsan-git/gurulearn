@@ -7,16 +7,15 @@ either all at once or step-by-step.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Optional, Sequence
 
 from .augment import AugmentResult, shuffle_augment
 from .data import (
     MergeResult,
     RebalanceResult,
     SplitResult,
-    load_class_names,
     merge_datasets,
     rebalance_splits,
     split_datasets,
@@ -366,10 +365,10 @@ class OCRPipeline:
             if self.result.evaluate:
                 print(f"  Final accuracy: {self.result.evaluate.accuracy * 100:.2f}%")
             print(f"  Model saved:    {self.result.model_path}")
-            print(f"\n  Quick inference:")
-            print(f'    from gurulearn.ocr import OCRPredictor')
+            print("\n  Quick inference:")
+            print('    from gurulearn.ocr import OCRPredictor')
             print(f'    p = OCRPredictor("{self.result.model_path}")')
-            print(f'    print(p.predict("image.jpg").text)')
+            print('    print(p.predict("image.jpg").text)')
 
         return self.result
 

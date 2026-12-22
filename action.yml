@@ -1,0 +1,54 @@
+name: gurulearn data check
+description: Fail the build when a dataset has target leakage, duplicates, drift or other problems that break models.
+author: Guru Dharsan T
+branding:
+  icon: check-circle
+  color: purple
+inputs:
+  files:
+    description: Tables to check, separated by spaces or new lines. Wildcards work (data/*.csv).
+    required: true
+  target:
+    description: Column you want to predict. Turns on the leakage and label checks.
+    default: ""
+  test:
+    description: Test or new data to compare every file with (drift, overlap, unseen categories).
+    default: ""
+  fail-on:
+    description: "Lowest severity that fails the build: critical, warning, info or never."
+    default: critical
+  min-score:
+    description: Also fail below this health score (0 to 100).
+    default: ""
+  ignore:
+    description: Comma-separated check names to accept, for example id_column.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+    - shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python -m venv "$RUNNER_TEMP/gurulearn"
+        if [ -d "$RUNNER_TEMP/gurulearn/Scripts" ]; then bin=Scripts; else bin=bin; fi
+        "$RUNNER_TEMP/gurulearn/$bin/python" -m pip install --quiet "$ACTION_PATH[data]"
+        echo "GURULEARN=$RUNNER_TEMP/gurulearn/$bin/gurulearn" >> "$GITHUB_ENV"
+    - shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+        TARGET: ${{ inputs.target }}
+        TEST_DATA: ${{ inputs.test }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        MIN_SCORE: ${{ inputs.min-score }}
+        IGNORE: ${{ inputs.ignore }}
+      run: |
+        args=(--fail-on "$FAIL_ON")
+        if [ -n "$TARGET" ]; then args+=(--target "$TARGET"); fi
+        if [ -n "$TEST_DATA" ]; then args+=(--test "$TEST_DATA"); fi
+        if [ -n "$MIN_SCORE" ]; then args+=(--min-score "$MIN_SCORE"); fi
+        if [ -n "$IGNORE" ]; then args+=(--ignore "$IGNORE"); fi
+        "$GURULEARN" check "${args[@]}" -- $FILES

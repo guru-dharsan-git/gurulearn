@@ -1,5 +1,39 @@
 # Changelog
 
+## 7.0.0 — Real data, real projects
+
+### License
+- gurulearn is now under the standard **MIT license**. The `LICENSE` file of earlier versions did not allow commercial use, although the README and PyPI said MIT. From this version on, companies can use it freely.
+
+### `gl.auto` and `MLModelAnalysis` on real tables
+- **Warns when a column gives away the answer.** The public Titanic table used to score 100% without a word, because its `alive` column repeats `survived`. You now get a `gl.DataLeakageWarning`, and the columns are in `model.leaky_columns_` and `model.summary()`.
+- **Finishes on larger tables.** With two CPU cores, training on the Telco churn and adult income tables had not finished after 250 seconds, and California housing took 129. They now take 23, 31 and 30 seconds. Candidates are screened on a sample and only the best go through the full comparison. `time_budget=` (60 seconds by default) stops the comparison early.
+- **Cleans columns by itself:** drops ID-like and empty columns and reads numbers stored as text (`"1,200"`), in training and in `predict`. What it did is in `model.cleaning_`. Turn it off with `auto_clean=False`.
+- **Counts are numbers.** Whole-number targets with more than 20 distinct values (age, rooms, rings) are always regression. They used to become classification on tables with many rows.
+- **The final model learns from all your rows.** The held-out 20% is used to measure it first, and `evaluate()` still reports that honest result. Before, those rows were never learned from. `refit=False` keeps the old behaviour.
+- New built-in models `hist_gradient_boosting` and `extra_trees`, and a `blend` of the three best models that is used when it scores higher (`blend=False` turns it off).
+- Columns with more than 50 distinct values keep the 50 most common ones and group the rest.
+
+### Data checks for other projects
+- `gurulearn check` command with exit codes, `--fail-on`, `--min-score`, `--ignore`, `--json`, `--report` and `--fix`.
+- A GitHub Action (`uses: guru-dharsan-git/gurulearn@v7.0.0`) and a pre-commit hook (`gurulearn-check`).
+- `checkup.raise_if_bad()` and `checkup.failures()` for tests and pipelines.
+- Fixed: columns such as `paid` were taken for IDs because the name ends in "id", and `fix()` dropped them.
+
+### Tools for AI assistants
+- `gurulearn mcp` serves local tools to check data, train, predict, find unusual rows and read documents. Needs `pip install "gurulearn[mcp]"`.
+
+### Also new
+- `gurulearn train` and `gurulearn predict` commands.
+- Editors and type checkers now see the types of `gl.auto`, `gl.check` and every other public name.
+- Reproducible benchmarks in `benchmarks/`.
+
+### Upgrading from 6.x
+- Python 3.10 and NumPy 1.24.1 or newer are needed (forecast plots fail with NumPy 1.24.0).
+- Models saved with 6.x still load.
+- If you train on whole-number class codes with more than 20 classes, pass `task_type="classification"`.
+- Scores and the chosen model can differ from 6.x because more models are compared. For the old behaviour, name the models: `MLModelAnalysis(models=["random_forest", ...], auto_clean=False)`.
+
 ## 6.3.0 — Document intelligence
 
 Nothing is removed or renamed: code written for 6.0–6.2 keeps working.

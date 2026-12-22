@@ -6,7 +6,6 @@ Provides functions to check if required and optional dependencies are installed.
 
 from __future__ import annotations
 
-import sys
 from typing import NamedTuple
 
 
@@ -22,7 +21,7 @@ class DependencyStatus(NamedTuple):
 # Core dependencies required for basic functionality
 # Keep minimum versions in sync with pyproject.toml.
 CORE_DEPENDENCIES = {
-    "numpy": {"import": "numpy", "min_version": "1.24.0", "pip": "numpy"},
+    "numpy": {"import": "numpy", "min_version": "1.24.1", "pip": "numpy"},
     "pandas": {"import": "pandas", "min_version": "2.0.0", "pip": "pandas"},
     "scikit-learn": {"import": "sklearn", "min_version": "1.3.0", "pip": "scikit-learn"},
 }
@@ -73,6 +72,9 @@ OPTIONAL_DEPENDENCIES = {
         "gradio": {"import": "gradio", "min_version": "4.0.0", "pip": "gradio"},
         "fastapi": {"import": "fastapi", "min_version": "0.100.0", "pip": "fastapi"},
         "uvicorn": {"import": "uvicorn", "min_version": "0.23.0", "pip": "uvicorn"},
+    },
+    "mcp": {
+        "mcp": {"import": "mcp", "min_version": "1.10.0", "pip": "mcp"},
     },
     "explain": {
         "shap": {"import": "shap", "min_version": "0.44.0", "pip": "shap"},

@@ -17,7 +17,7 @@ gl.gpu_info()
 
 ```bash
 pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.4
-pip install gurulearn[vision]
+pip install "gurulearn[vision]"
 ```
 
 3. Train as usual. PyTorch exposes AMD GPUs through the familiar `cuda` device, so `device="auto"` just works:
