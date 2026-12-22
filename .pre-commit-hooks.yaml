@@ -1,0 +1,6 @@
+- id: gurulearn-check
+  name: gurulearn data check
+  description: Find leakage, duplicates and other problems in committed data files.
+  entry: gurulearn check
+  language: python
+  types_or: [csv, tsv]

@@ -16,9 +16,7 @@ import json
 import os
 import platform
 import random
-import sys
 import zipfile
-from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple

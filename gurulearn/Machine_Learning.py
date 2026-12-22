@@ -7,6 +7,7 @@ and classification tasks.
 
 from __future__ import annotations
 
+import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,8 +21,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import (
-    accuracy_score, classification_report, confusion_matrix,
-    f1_score, get_scorer, make_scorer, mean_absolute_error, mean_squared_error, r2_score
+    accuracy_score, classification_report, f1_score, get_scorer, make_scorer, mean_absolute_error, mean_squared_error, r2_score
 )
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
@@ -29,8 +29,10 @@ from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
 
 # Regression models
 from sklearn.ensemble import (
-    AdaBoostRegressor, GradientBoostingRegressor, RandomForestRegressor,
-    AdaBoostClassifier, GradientBoostingClassifier, RandomForestClassifier
+    AdaBoostClassifier, AdaBoostRegressor, ExtraTreesClassifier, ExtraTreesRegressor,
+    GradientBoostingClassifier, GradientBoostingRegressor, HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor,
+    VotingClassifier, VotingRegressor,
 )
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
@@ -80,6 +82,22 @@ METRIC_ALIASES: dict[str, str] = {
 # of a category (one-hot).
 _FREE_TEXT_MIN_CHARS = 25
 
+# Model selection on larger tables: every candidate is screened on a small
+# sample, and only the best few are cross-validated on (up to) this many rows.
+_SCREEN_ROWS = 2_000
+_SELECT_ROWS = 20_000
+_FINALISTS = 4
+# Training time of these grows too fast with the number of rows to be useful on
+# larger tables, where hist_gradient_boosting is both faster and as accurate.
+_MAX_ROWS = {"svm": 4_000, "mlp": 4_000, "knn": 10_000, "gradient_boosting": 10_000}
+_SMALL_DATA_ROWS = 10_000
+# One-hot encode at most this many values per column; the rest become "other".
+_MAX_CATEGORIES = 50
+
+
+class DataLeakageWarning(UserWarning):
+    """A feature gives away the target, so the scores can't be trusted."""
+
 
 def _resolve_scoring(metric: Any, task_type: str, n_classes: int = 2):
     """Turn a metric name or function into something cross_val_score accepts."""
@@ -113,9 +131,20 @@ def _make_one_hot_encoder() -> OneHotEncoder:
     old name was removed in 1.4.
     """
     try:
-        return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+        return OneHotEncoder(handle_unknown="infrequent_if_exist", sparse_output=False,
+                             max_categories=_MAX_CATEGORIES)
     except TypeError:  # scikit-learn < 1.2
         return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+
+def _few_whole_numbers(y: pd.Series) -> bool:
+    """True when whole-number targets look like class codes, not amounts.
+
+    Counts such as age, rooms or rings have dozens of distinct values and are
+    regression targets however many rows there are.
+    """
+    n_unique = y.nunique()
+    return n_unique <= 10 or (n_unique <= 20 and n_unique / len(y) < 0.05)
 
 
 def _is_categorical_like(series: pd.Series) -> bool:
@@ -223,6 +252,15 @@ class MLModelAnalysis(GuruModel):
         text_columns: Columns to treat as free text (TF-IDF). ``None``
             detects long text automatically; ``[]`` turns it off.
         cv: Cross-validation folds used to compare models.
+        time_budget: Stop comparing models after about this many seconds and
+            use the best one so far (a model that is already training is
+            allowed to finish). ``None`` means no limit.
+        auto_clean: Drop ID-like and empty columns and read numbers stored as
+            text (``"1,200"``) as numbers. What was done is in ``cleaning_``.
+        check_leakage: Warn (``DataLeakageWarning``) when a single column
+            predicts the target almost perfectly.
+        blend: Also try the average of the three best models, and use it when
+            it scores higher (skipped with ``class_weight`` or ``models``).
         random_state: Seed for splits and models.
         verbose: Print progress and metrics.
 
@@ -250,6 +288,10 @@ class MLModelAnalysis(GuruModel):
         cv: int = 5,
         random_state: int = 42,
         verbose: bool = True,
+        time_budget: float | None = 60,
+        auto_clean: bool = True,
+        check_leakage: bool = True,
+        blend: bool = True,
     ):
         if task_type not in ("auto", "regression", "classification"):
             raise ValueError("task_type must be 'auto', 'regression' or 'classification'")
@@ -262,6 +304,15 @@ class MLModelAnalysis(GuruModel):
         self.cv = cv
         self.random_state = random_state
         self.verbose = verbose
+        self.time_budget = time_budget
+        self.auto_clean = auto_clean
+        self.check_leakage = check_leakage
+        self.blend = blend
+        self.cleaning_: list[str] = []
+        self.leaky_columns_: list[str] = []
+        self.screening_scores: dict[str, float] = {}
+        self._numeric_text_columns: list[str] = []
+        self._own_models = models is not None
         self.result: ModelResult | None = None
         self.model_scores: dict[str, float] = {}
         self._text_columns: list[str] = []
@@ -382,10 +433,13 @@ class MLModelAnalysis(GuruModel):
 
     def _initialize_models(self) -> None:
         """Initialize available models for both tasks."""
+        # Fast, strong models come first so that a time budget still tries them.
         self.regression_models = {
             "linear_regression": LinearRegression(),
+            "hist_gradient_boosting": HistGradientBoostingRegressor(random_state=42),
             "decision_tree": DecisionTreeRegressor(random_state=42),
             "random_forest": RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1),
+            "extra_trees": ExtraTreesRegressor(n_estimators=100, random_state=42, n_jobs=-1),
             "gradient_boosting": GradientBoostingRegressor(random_state=42),
             "svm": SVR(),
             "knn": KNeighborsRegressor(),
@@ -395,8 +449,10 @@ class MLModelAnalysis(GuruModel):
         
         self.classification_models = {
             "logistic_regression": LogisticRegression(max_iter=500, random_state=42),
+            "hist_gradient_boosting": HistGradientBoostingClassifier(random_state=42),
             "decision_tree": DecisionTreeClassifier(random_state=42),
             "random_forest": RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1),
+            "extra_trees": ExtraTreesClassifier(n_estimators=100, random_state=42, n_jobs=-1),
             "gradient_boosting": GradientBoostingClassifier(random_state=42),
             "svm": SVC(probability=True, random_state=42),
             "knn": KNeighborsClassifier(),
@@ -427,11 +483,7 @@ class MLModelAnalysis(GuruModel):
         if pd.api.types.is_float_dtype(y.dtype) and not np.all(np.mod(y.to_numpy(), 1) == 0):
             return "regression"
 
-        n_unique = y.nunique()
-        if n_unique <= 10 or n_unique / len(y) < 0.05:
-            return "classification"
-
-        return "regression"
+        return "classification" if _few_whole_numbers(y) else "regression"
 
     @staticmethod
     def _to_datetime(series: pd.Series) -> pd.Series:
@@ -595,6 +647,74 @@ class MLModelAnalysis(GuruModel):
             feature_names.extend(str(f) for f in features)
         return feature_names
 
+    def _clean_columns(self, df: pd.DataFrame, target_column: str) -> pd.DataFrame:
+        """Repairs that every real-world table needs (see ``auto_clean``)."""
+        from .doctor import _clean_number_text, _placeholder_mask, is_id_name
+
+        n = len(df)
+        keep_text = set(self.text_columns or [])
+        numbers, ids, empty = [], [], []
+        for col in df.columns:
+            if col == target_column or col in keep_text or col in self._date_columns:
+                continue
+            series = df[col]
+            values = series.dropna()
+            if values.empty:
+                empty.append(col)
+                continue
+            is_text = _is_text_dtype(series)
+            if is_text:
+                values = values[~_placeholder_mask(values)]
+                # Codes such as "00501" are labels, not amounts
+                coded = values.astype(str).str.match(r"\s*0\d").any()
+                if len(values) and not coded and _clean_number_text(values).notna().mean() >= 0.95:
+                    numbers.append(col)
+                    continue
+            unique = values.nunique()
+            if n >= 20 and unique >= 0.98 * n:
+                if is_text:
+                    text = values.astype(str)
+                    sentence = (text.str.len().mean() >= _FREE_TEXT_MIN_CHARS
+                                and text.str.count(r"\s+").mean() >= 2)
+                    if not sentence:
+                        ids.append(col)
+                elif pd.api.types.is_integer_dtype(series.dtype) and unique == n and is_id_name(col):
+                    ids.append(col)
+        if len(ids) + len(empty) >= df.shape[1] - 1:  # never drop every feature
+            ids = []
+        self._numeric_text_columns = numbers
+        self.cleaning_ = []
+        for cols, what in ((numbers, "read text as numbers"), (ids, "ignored ID-like columns"),
+                           (empty, "ignored empty columns")):
+            if cols:
+                self.cleaning_.append(f"{what}: {', '.join(map(str, cols))}")
+                self._log(f"Cleaning - {self.cleaning_[-1]}")
+        return self._convert_numbers(df.drop(columns=ids + empty))
+
+    def _convert_numbers(self, df: pd.DataFrame) -> pd.DataFrame:
+        if not self._numeric_text_columns:
+            return df
+        from .doctor import _clean_number_text
+
+        df = df.copy()
+        for col in self._numeric_text_columns:
+            if col in df.columns:
+                df[col] = _clean_number_text(df[col]).astype(float)
+        return df
+
+    def _warn_about_leaks(self, X: pd.DataFrame, y: np.ndarray, task_type: str) -> None:
+        from .doctor import find_leaks
+
+        self.leaky_columns_ = find_leaks(X, y, task_type, seed=self.random_state)
+        if self.leaky_columns_:
+            cols = self.leaky_columns_
+            warnings.warn(
+                f"{'Column' if len(cols) == 1 else 'Columns'} {', '.join(map(repr, cols))} "
+                f"{'gives' if len(cols) == 1 else 'give'} away '{self.target_name}' almost perfectly, "
+                "so the scores are probably too good to be true. Unless you will know the value "
+                f"before the outcome happens, train again with drop_columns={cols}.",
+                DataLeakageWarning, stacklevel=4)
+
     def _prepare_frame(self, csv_file: str | Path | pd.DataFrame, target_column: str):
         """Load data, engineer date features and split into X / y."""
         from .io import read
@@ -613,6 +733,9 @@ class MLModelAnalysis(GuruModel):
         self._date_columns = (
             self._find_date_columns(df, target_column) if self.auto_feature_engineering else []
         )
+        self._numeric_text_columns, self.cleaning_ = [], []
+        if self.auto_clean:
+            df = self._clean_columns(df, target_column)
         if self._date_columns:
             df = self._engineer_date_features(df, target_column, self._date_columns)
 
@@ -673,31 +796,76 @@ class MLModelAnalysis(GuruModel):
         except Exception:
             return -np.inf
 
+    def _sample_rows(self, X: pd.DataFrame, y: np.ndarray, n: int, task_type: str):
+        """A random (stratified when possible) subset of ``n`` rows."""
+        if len(X) <= n:
+            return X, y
+        stratify = y if task_type == "classification" and np.bincount(y).min() >= 2 else None
+        try:
+            X_s, _, y_s, _ = train_test_split(X, y, train_size=n, stratify=stratify,
+                                              random_state=self.random_state)
+        except ValueError:  # more classes than rows in the sample
+            X_s, _, y_s, _ = train_test_split(X, y, train_size=n, random_state=self.random_state)
+        return X_s, y_s
+
     def _auto_select_model(self, X: pd.DataFrame, y: np.ndarray, task_type: str) -> str:
-        """Automatically select the best model."""
+        """Pick the best model by cross-validation.
+
+        Small tables: every candidate is cross-validated on all rows. Larger
+        ones: candidates are screened on a sample first and only the best few
+        go through the full comparison, so the time grows slowly with size.
+        """
         models = self.regression_models if task_type == "regression" else self.classification_models
         if not models:
             raise ValueError(f"No {task_type} models to choose from. Add one with add_model().")
-        best_score = -np.inf
-        best_model_name = list(models.keys())[0]
-        self.model_scores = {}
+        start = time.monotonic()
+        self.model_scores, self.screening_scores = {}, {}
+        if not self._own_models:
+            models.pop("blend", None)  # left over from an earlier fit
+        names = list(models)
+        if not self._own_models:
+            names = [n for n in names if len(X) <= _MAX_ROWS.get(n, len(X))]
 
         metric_name = self.metric if isinstance(self.metric, str) else (
             "custom" if self.metric is not None else ("r2" if task_type == "regression" else "accuracy"))
-        self._log(f"Evaluating models ({metric_name}, {self.cv}-fold CV)...")
-        for name, model in models.items():
-            try:
-                score = self._evaluate_model(model, X, y, task_type)
-                self.model_scores[name] = score
-                self._log(f"  {name}: {score:.4f}")
-                if score > best_score:
-                    best_score = score
-                    best_model_name = name
-            except Exception as e:
-                self._log(f"  {name}: Error - {e}")
-        
-        self._log(f"\nBest model: {best_model_name} (score: {best_score:.4f})")
-        return best_model_name
+
+        def compare(names: list[str], X, y, cv: int) -> dict[str, float]:
+            scores: dict[str, float] = {}
+            for name in names:
+                if scores and self.time_budget is not None and time.monotonic() - start > self.time_budget:
+                    self._log(f"  time budget of {self.time_budget:g}s reached, "
+                              f"not tried: {', '.join(n for n in names if n not in scores)}")
+                    break
+                scores[name] = self._evaluate_model(models[name], X, y, task_type, cv)
+                self._log(f"  {name}: {scores[name]:.4f}")
+            return scores
+
+        if len(X) > 2 * _SCREEN_ROWS and len(names) > _FINALISTS:
+            X_s, y_s = self._sample_rows(X, y, _SCREEN_ROWS, task_type)
+            self._log(f"Screening {len(names)} models on {len(X_s):,} rows ({metric_name})...")
+            self.screening_scores = compare(names, X_s, y_s, min(3, self.cv))
+            names = sorted(self.screening_scores, key=self.screening_scores.get, reverse=True)[:_FINALISTS]
+
+        X_c, y_c = self._sample_rows(X, y, _SELECT_ROWS, task_type)
+        cv = self.cv if len(X_c) <= _SMALL_DATA_ROWS else min(3, self.cv)
+        self._log(f"Evaluating models ({metric_name}, {cv}-fold CV on {len(X_c):,} rows)...")
+        self.model_scores = compare(names, X_c, y_c, cv)
+        best = max(self.model_scores, key=self.model_scores.get)
+
+        # Averaging the best few models is often a little better than any of them
+        top = [n for n in sorted(self.model_scores, key=self.model_scores.get, reverse=True)
+               if np.isfinite(self.model_scores[n])][:3]
+        in_time = self.time_budget is None or time.monotonic() - start < self.time_budget / 2
+        if self.blend and not self._own_models and self.class_weight is None and len(top) == 3 and in_time:
+            members = [(n, self._prepare_estimator(models[n], task_type)) for n in top]
+            models["blend"] = (VotingRegressor(members) if task_type == "regression"
+                               else VotingClassifier(members, voting="soft"))
+            self.model_scores.update(compare(["blend"], X_c, y_c, cv))
+            if self.model_scores["blend"] > self.model_scores[best]:
+                best = "blend"
+                self._log(f"  blend = average of {', '.join(top)}")
+        self._log(f"\nBest model: {best} (score: {self.model_scores[best]:.4f})")
+        return best
 
     def _compute_metrics(self, y_train, train_pred, y_test, test_pred, task_type: str) -> ModelMetrics:
         if task_type == "regression":
@@ -765,7 +933,8 @@ class MLModelAnalysis(GuruModel):
         # Detect task type
         if self.task_type == "auto":
             detected_type = self._detect_task_type(y)
-            self._log(f"Auto-detected task type: {detected_type}")
+            other = "classification" if detected_type == "regression" else "regression"
+            self._log(f"Auto-detected task type: {detected_type} (wrong? pass task_type='{other}')")
         else:
             detected_type = self.task_type
         
@@ -777,6 +946,9 @@ class MLModelAnalysis(GuruModel):
             self._label_encoder = None
             y = pd.to_numeric(y, errors="raise").to_numpy(dtype=float)
         
+        if self.check_leakage:
+            self._warn_about_leaks(X, y, detected_type)
+
         # Split raw data first; all preprocessing is fit on the training part only
         stratify = None
         if detected_type == "classification":
@@ -986,6 +1158,7 @@ class MLModelAnalysis(GuruModel):
             "classes": [str(c) for c in self._label_encoder.classes_] if self._label_encoder is not None else None,
             "model_scores": dict(self.model_scores),
             "metrics": self.result.metrics.to_dict() if self.result else {},
+            "possible_leaks": list(self.leaky_columns_),
         }
 
     def explain(self, data: Any = None, target: str | None = None, method: str = "auto",
@@ -1042,6 +1215,8 @@ class MLModelAnalysis(GuruModel):
             "label_encoder": self._label_encoder,
             "feature_columns": self._feature_columns,
             "date_columns": self._date_columns,
+            "numeric_text_columns": self._numeric_text_columns,
+            "leaky_columns": self.leaky_columns_,
             "text_columns": self._text_columns,
             "schema": self._schema,
             "model_scores": self.model_scores,
@@ -1072,6 +1247,8 @@ class MLModelAnalysis(GuruModel):
         self._label_encoder = data.get("label_encoder")
         self._feature_columns = data.get("feature_columns", [])
         self._date_columns = data.get("date_columns", [])
+        self._numeric_text_columns = data.get("numeric_text_columns", [])
+        self.leaky_columns_ = data.get("leaky_columns", [])
         self._text_columns = data.get("text_columns", [])
         self._schema = data.get("schema", [])
         self.model_scores = data.get("model_scores", {})
@@ -1099,6 +1276,8 @@ class MLModelAnalysis(GuruModel):
             df = pd.DataFrame(input_data)
         else:
             df = input_data.copy()
+
+        df = self._convert_numbers(df)
 
         # Apply the same date feature engineering that was used in training
         if self._date_columns:
@@ -1233,6 +1412,11 @@ class MLModelAnalysis(GuruModel):
         self._log(comparison_df.to_string(index=False))
         
         return comparison_df
+
+
+def _is_text_dtype(series: pd.Series) -> bool:
+    return _is_categorical_like(series) and not (
+        isinstance(series.dtype, pd.CategoricalDtype) or pd.api.types.is_bool_dtype(series.dtype))
 
 
 def _balanced_accuracy(y, pred) -> float:

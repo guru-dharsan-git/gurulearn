@@ -1,31 +1,30 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gurulearn"
-version = "6.3.0"
-description = "Machine learning for every field in a few lines: document extraction from invoices, receipts and scans (local OCR + local LLM), AutoML for tables, text classification, forecasting, anomaly detection, images, audio and chat-with-your-documents, with explanations, reports and one-command web apps"
+version = "7.0.0"
+description = "Train, check and share machine learning models on your own data in a few lines: AutoML with leak detection, data checks for CI, offline document extraction and local tools for AI assistants"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Guru Dharsan T", email = "gurudharsan123@gmail.com"}
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = [
     "machine-learning", "deep-learning", "computer-vision", 
     "audio-processing", "nlp", "ai", "image-classification",
     "medical-imaging", "chatbot", "rag", "ocr", "ctc", "automl", "forecasting",
     "time-series", "anomaly-detection", "fraud-detection", "text-classification",
-    "explainable-ai", "document-ai", "document-extraction", "invoice-extraction", "idp", "receipt-ocr", "gst", "data-quality", "data-validation", "data-leakage", "rocm", "amd", "gpu", "shap", "gradio", "no-code", "healthcare", "finance", "education"
+    "explainable-ai", "document-ai", "document-extraction", "invoice-extraction", "idp", "receipt-ocr", "gst", "data-quality", "data-validation", "data-leakage", "rocm", "amd", "gpu", "shap", "gradio", "no-code", "mcp", "ai-agents", "data-testing", "healthcare", "finance", "education"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -128,6 +127,11 @@ nlp = [
     "sentence-transformers>=2.2",
 ]
 
+# Local tools for AI assistants: gurulearn mcp
+mcp = [
+    "mcp>=1.10",
+]
+
 # Extra ML models
 ml-extra = [
     "xgboost>=2.0",
@@ -154,7 +158,7 @@ dev = [
 
 # All dependencies (except GPU)
 full = [
-    "gurulearn[vision,audio,medical,agent,ml-extra,ocr,docs,data,app,explain,extract]",
+    "gurulearn[vision,audio,medical,agent,ml-extra,ocr,docs,data,app,explain,extract,mcp]",
 ]
 
 [project.scripts]
@@ -165,6 +169,7 @@ Homepage = "https://github.com/guru-dharsan-git/gurulearn"
 Documentation = "https://github.com/guru-dharsan-git/gurulearn#readme"
 Examples = "https://github.com/guru-dharsan-git/gurulearn/tree/main/examples"
 Repository = "https://github.com/guru-dharsan-git/gurulearn"
+Changelog = "https://github.com/guru-dharsan-git/gurulearn/blob/main/CHANGELOG.md"
 Issues = "https://github.com/guru-dharsan-git/gurulearn/issues"
 
 [tool.setuptools.packages.find]
@@ -186,6 +191,9 @@ target-version = "py310"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
 
 [tool.mypy]
 python_version = "3.10"

@@ -1,0 +1,13 @@
+name: Idea or request
+description: Suggest something that would make gurulearn more useful
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task and the data you have, more than the solution.
+    validations: {required: true}
+  - type: textarea
+    attributes:
+      label: How would you like it to look?
+      description: A few lines of code are ideal.

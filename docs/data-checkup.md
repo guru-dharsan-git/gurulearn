@@ -45,3 +45,5 @@ gl.DataDoctor(sample_size=50_000).check(df, target="y")
 ```
 
 The leakage scan trains a small decision tree on each column alone (cross-validated on a sample), so it takes a few seconds on large tables.
+
+To stop a pipeline or a build when the data is bad, use `checkup.raise_if_bad()` or `gurulearn check`: see [Data checks in CI](ci.md).

@@ -34,6 +34,8 @@ Document intelligence:
       statements, resumes, IDs, forms; digital or scanned; local OCR + local LLM; to Excel/JSON
     - DocumentAgent: the same with settings, plus .ask(doc, question)
 
+From the command line: gurulearn check | train | predict | extract | mcp
+
 Hardware: gpu_info(), get_device() - NVIDIA CUDA, AMD ROCm, Apple MPS, Intel XPU or CPU
 
 Helpers: read, load_documents, load, auto, datasets, make_report, export_app, serve
@@ -41,20 +43,41 @@ Helpers: read, load_documents, load, auto, datasets, make_report, export_app, se
 
 from __future__ import annotations
 
-__version__ = "6.3.0"  # keep in sync with pyproject.toml
+__version__ = "7.0.0"  # keep in sync with pyproject.toml
 __author__ = "Guru Dharsan T"
 __email__ = "gurudharsan123@gmail.com"
 
 # Type hints for IDE support (actual imports are lazy)
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from .ChatFlow import FlowBot as _FlowBot
-    from .CtScan import CTScanProcessor as _CTScanProcessor
-    from .Audio import AudioRecognition as _AudioRecognition
-    from .Image_Classification import ImageClassifier as _ImageClassifier
-    from .Machine_Learning import MLModelAnalysis as _MLModelAnalysis
-    from .AgentQA import QAAgent as _QAAgent
+if TYPE_CHECKING:  # lets editors and type checkers see the lazily loaded names
+    from . import datasets as datasets, docai as docai, ocr as ocr
+    from .ChatFlow import FlowBot as FlowBot
+    from .CtScan import CTScanProcessor as CTScanProcessor
+    from .Audio import AudioRecognition as AudioRecognition
+    from .Image_Classification import ImageClassifier as ImageClassifier
+    from .Machine_Learning import MLModelAnalysis as MLModelAnalysis
+    from .Machine_Learning import DataLeakageWarning as DataLeakageWarning
+    from .AgentQA import QAAgent as QAAgent
+    from .text import TextClassifier as TextClassifier
+    from .forecast import Forecaster as Forecaster
+    from .anomaly import AnomalyDetector as AnomalyDetector
+    from .enhance import ImageEnhancer as ImageEnhancer
+    from .io import read as read
+    from .io import load_documents as load_documents
+    from .loader import load as load
+    from .loader import auto as auto
+    from .report import make_report as make_report
+    from .deploy import export_app as export_app
+    from .deploy import serve as serve
+    from .device import gpu_info as gpu_info
+    from .device import get_device as get_device
+    from .doctor import check as check
+    from .doctor import DataDoctor as DataDoctor
+    from .doctor import DataCheckError as DataCheckError
+    from .docai import extract as extract
+    from .docai import DocumentAgent as DocumentAgent
+    from .docai import read_document as read_document
 
 # Module-level cache for lazy loaded classes
 _loaded_modules: dict[str, type] = {}
@@ -83,6 +106,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "get_device": (".device", "get_device"),
     "check": (".doctor", "check"),
     "DataDoctor": (".doctor", "DataDoctor"),
+    "DataCheckError": (".doctor", "DataCheckError"),
+    "DataLeakageWarning": (".Machine_Learning", "DataLeakageWarning"),
     "extract": (".docai", "extract"),
     "DocumentAgent": (".docai", "DocumentAgent"),
     "read_document": (".docai", "read_document"),
@@ -117,6 +142,8 @@ __all__ = [
     "get_device",
     "check",
     "DataDoctor",
+    "DataCheckError",
+    "DataLeakageWarning",
     "extract",
     "DocumentAgent",
     "read_document",

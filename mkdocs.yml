@@ -22,9 +22,14 @@ nav:
       - Audio: models/audio.md
       - Chat with documents: models/qa.md
       - Image enhancement: models/enhance.md
+      - Train your own OCR: models/ocr.md
+      - Chat flows: models/flowbot.md
   - Data: data.md
   - Document extraction: extract.md
   - Data Doctor: data-checkup.md
+  - Data checks in CI: ci.md
+  - AI assistants (MCP): ai-assistants.md
+  - Benchmarks: benchmarks.md
   - GPUs (CUDA, ROCm, MPS): gpu.md
   - Explain, report and share: share.md
 markdown_extensions: [admonition, pymdownx.highlight, pymdownx.superfences, tables, toc]

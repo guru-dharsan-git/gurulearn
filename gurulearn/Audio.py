@@ -7,10 +7,9 @@ Provides training and inference for audio classification using CNN-LSTM models.
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import librosa
 import numpy as np

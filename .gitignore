@@ -20,3 +20,4 @@ faiss_langchain_db/
 trained_model.pth
 trained_model.json
 feature_importance.png
+benchmarks/data/

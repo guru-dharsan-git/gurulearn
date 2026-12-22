@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence, Union
+from typing import List, Optional, Sequence, Union, TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -60,6 +60,9 @@ def _to_gray_uint8(image) -> np.ndarray:
         img = np.clip(img, 0, 255).astype(np.uint8)
     return img
 
+if TYPE_CHECKING:
+    import torch
+
 
 @dataclass
 class PredictionResult:
@@ -93,7 +96,6 @@ class OCRPredictor:
             model_path: Path to a ``.guruocr`` file.
             device: ``"cuda"``, ``"rocm"``/``"amd"``, ``"mps"``, ``"cpu"`` ... Auto-detected if *None*.
         """
-        import torch
 
         self.model_path = Path(model_path)
         state_dict, self.meta = load_guruocr(self.model_path)

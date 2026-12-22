@@ -6,7 +6,6 @@ Provides functions to check if required and optional dependencies are installed.
 
 from __future__ import annotations
 
-import sys
 from typing import NamedTuple
 
 
@@ -73,6 +72,9 @@ OPTIONAL_DEPENDENCIES = {
         "gradio": {"import": "gradio", "min_version": "4.0.0", "pip": "gradio"},
         "fastapi": {"import": "fastapi", "min_version": "0.100.0", "pip": "fastapi"},
         "uvicorn": {"import": "uvicorn", "min_version": "0.23.0", "pip": "uvicorn"},
+    },
+    "mcp": {
+        "mcp": {"import": "mcp", "min_version": "1.10.0", "pip": "mcp"},
     },
     "explain": {
         "shap": {"import": "shap", "min_version": "0.44.0", "pip": "shap"},
